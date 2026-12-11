@@ -31,7 +31,7 @@ class TestS3EndpointUrl(unittest.TestCase):
             with self.subTest(region=region), patch("boto3.client", return_value=MagicMock()) as client:
                 upload(offsite(region=region, endpoint_url=expected))
                 client.assert_called_once()
-                self.assertEqual(client.call_args.kwargs["endpoint_url"], expected)
+                self.assertEqual(client.call_args.kwargs.get("endpoint_url"), expected)
 
     def test_site_backup_upload(self):
         site = bare(Site)

@@ -318,7 +318,7 @@ class TestProxy(unittest.TestCase):
         ipv6 = [line for line in listen_lines if "[::" in line]
         self.assertTrue(ipv4)
         self.assertEqual(len(ipv4), len(ipv6), listen_lines)
-        self.assertIn("listen [::]:443 http2 ssl", rendered)
+        self.assertIn("listen [::]:443 ssl", rendered)
         self.assertIn("listen [::]:80;", rendered)
 
     def test_shipped_dhparam_file_is_the_ffdhe2048_group(self):

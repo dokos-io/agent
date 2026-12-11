@@ -24,14 +24,31 @@ STORED_ASSETS = f"/home/frappe/context/stored_assets/{APP_NAME}/assets.tar.gz"
 UNUSABLE_ARCHIVE_ERRORS = (OSError, EOFError, RuntimeError, tarfile.TarError, zlib.error)
 
 
-def _write_assets(file: os.DirEntry, assets_file: str, relative_path: str):
+def _frappe_uses_rollup() -> bool:
+    """Frappe v13 builds with rollup into sites/assets/js and css, outside the app,
+    so its assets can't be captured in or restored from a tarball. v14+ has esbuild."""
+    return not os.path.isdir(os.path.join(os.getcwd(), "apps", "frappe", "esbuild"))
+
+
+def _frappe_has_compile_po_to_mo() -> bool:
+    """`bench compile-po-to-mo` only exists from Frappe v15.24.0."""
+    gettext_commands = os.path.join(os.getcwd(), "apps", "frappe", "frappe", "commands", "gettext.py")
+    if not os.path.isfile(gettext_commands):
+        return False
+    with open(gettext_commands) as f:
+        return "compile-po-to-mo" in f.read()
+
+
+def _write_assets(file: os.DirEntry, assets_file: str, relative_path: str, key_prefix: str = ""):
+    # Frappe keys RTL styles as rtl_<name> in assets-rtl.json
+    key_parts = file.name.rsplit(".", maxsplit=2)
+    if len(key_parts) > 2:
+        key_parts.pop(-2)  # Remove hash part
+    key = key_prefix + ".".join(key_parts)
+
     if os.path.exists(assets_file):
         with open(assets_file, "r+") as f:
             data = json.load(f)
-            key_parts = file.name.rsplit(".", maxsplit=2)
-            if len(key_parts) > 2:
-                key_parts.pop(-2)  # Remove hash part
-            key = ".".join(key_parts)
 
             if key not in data:
                 data[key] = relative_path
@@ -41,7 +58,7 @@ def _write_assets(file: os.DirEntry, assets_file: str, relative_path: str):
             f.truncate()
     else:
         with open(assets_file, "w") as f:
-            json.dump({file.name: relative_path}, f, indent=4)
+            json.dump({key: relative_path}, f, indent=4)
 
 
 def _write_js_and_css_assets(app: str, dist_folder: str) -> None:
@@ -70,7 +87,7 @@ def _write_js_and_css_assets(app: str, dist_folder: str) -> None:
             continue
 
         relative_path = f"/assets/{app}/dist/css-rtl/{file.name}"
-        _write_assets(file, assets_rtl_file, relative_path)
+        _write_assets(file, assets_rtl_file, relative_path, key_prefix="rtl_")
 
 
 def _update_assets_json(app: str) -> None:
@@ -109,6 +126,7 @@ def link_node_modules(bench_path: str, app_name: str, app_public_path: str) -> N
     if os.path.isdir(node_modules) and not os.path.lexists(link):
         os.symlink(node_modules, link)
 
+
 def extract_assets(app_name: str, tar_path: str) -> None:
     """Apply the stored changed build files over the app, and restore the links bench build makes."""
     if not hasattr(tarfile, "data_filter"):
@@ -133,7 +151,8 @@ def extract_assets(app_name: str, tar_path: str) -> None:
         os.unlink(assets_path)
     elif os.path.exists(assets_path):
         shutil.rmtree(assets_path)
-    os.symlink(app_public_path, assets_path)
+    if os.path.exists(app_public_path):
+        os.symlink(app_public_path, assets_path)
     link_node_modules(bench_path, app_name, app_public_path)
 
     print(f"Build files applied to {app_path} and symlink restored at {assets_path}")
@@ -167,6 +186,7 @@ def _replace(src: str, dest: str) -> None:
         shutil.rmtree(dest)
     shutil.move(src, dest)
 
+
 def main():
     """Use the app's stored assets if the agent put them in the build context, else build them"""
     env = os.environ.copy()
@@ -176,6 +196,13 @@ def main():
     print("Fetching app without assets...")
     subprocess.run(["bench", "get-app", app_path, "--skip-assets"], check=True, env=env)
 
+    change_working_directory()
+    if _frappe_uses_rollup():
+        # v13: a normal build only (it has no --production flag)
+        print("Frappe v13 detected. Building without stored assets...")
+        subprocess.run(["bench", "build", "--app", APP_NAME], check=True, env=env)
+        return
+
     asset_filename = f"{APP_NAME}.{APP_HASH}.tar.gz"
     if os.path.isfile(STORED_ASSETS):
         print(f"Assets {asset_filename} found in store. Extracting and setting up...")
@@ -183,8 +210,14 @@ def main():
             extract_assets(APP_NAME, STORED_ASSETS)
             _update_assets_json(APP_NAME)
             change_working_directory()
-            subprocess.run(["bench", "compile-po-to-mo", "--app", f"{APP_NAME}"], check=True, env=env)
-            subprocess.run(["../env/bin/python", "/usr/local/bin/run_hooks.py", f"{APP_NAME}"], check=True, env=env, cwd=os.getcwd()+"/sites")
+            if _frappe_has_compile_po_to_mo():
+                subprocess.run(["bench", "compile-po-to-mo", "--app", f"{APP_NAME}"], check=True, env=env)
+            subprocess.run(
+                ["../env/bin/python", "/usr/local/bin/run_hooks.py", f"{APP_NAME}"],
+                check=True,
+                env=env,
+                cwd=os.getcwd() + "/sites",
+            )
             return
         except UNUSABLE_ARCHIVE_ERRORS as e:
             print(f"Stored assets could not be used: {e}")
@@ -193,19 +226,29 @@ def main():
     subprocess.run(["touch", f"/home/frappe/time_marker_{APP_NAME}"], check=True, env=env)
     build_assets(APP_NAME)
     change_working_directory()
-    app_dir = os.getcwd()+f"/apps/{APP_NAME}"
+    app_dir = os.getcwd() + f"/apps/{APP_NAME}"
     list_path = f"/home/frappe/added_files_{APP_NAME}.txt"
     tar_path = f"/home/frappe/added_files_{APP_NAME}.tar.gz"
 
     with open(list_path, "w") as f:
         subprocess.run(
             [
-                "find", ".", "-mindepth", "1",
-                "-name", "node_modules", "-prune",
+                "find",
+                ".",
+                "-mindepth",
+                "1",
+                "-name",
+                "node_modules",
+                "-prune",
                 "-o",
-                "-cnewer", f"/home/frappe/time_marker_{APP_NAME}", "-printf", "%P\n",
+                "-cnewer",
+                f"/home/frappe/time_marker_{APP_NAME}",
+                "-printf",
+                "%P\n",
             ],
-            cwd=app_dir, stdout=f, check=True,
+            cwd=app_dir,
+            stdout=f,
+            check=True,
         )
 
     # --no-recursion: the list already names every changed file, and the
@@ -214,6 +257,7 @@ def main():
         ["tar", "-czf", tar_path, "--no-recursion", "-C", app_dir, "-T", list_path],
         check=True,
     )
+
 
 if __name__ == "__main__":
     main()
