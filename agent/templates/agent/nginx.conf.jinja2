@@ -276,7 +276,13 @@ server {
 
 	location /elasticsearch/ {
 		auth_basic "Elasticsearch";
+		{# @dokos: per-user access (security plan 05), set elasticsearch_htpasswd in config.json #}
+		{% if elasticsearch_htpasswd %}
+		auth_basic_user_file {{ elasticsearch_htpasswd }};
+		if ($es_shipper_denied) { return 403; }
+		{% else %}
 		auth_basic_user_file /home/frappe/agent/nginx/kibana.htpasswd;
+		{% endif %}
 
 		proxy_set_header Upgrade $http_upgrade;
 		proxy_set_header Connection "upgrade";
