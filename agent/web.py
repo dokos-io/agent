@@ -21,6 +21,7 @@ from agent.backup_log import InvalidRange, parse_range
 from agent.base import AgentException
 from agent.build_capacity import get_build_capacity
 from agent.builder import ImageBuilder
+from agent.context_upload_builder import ContextUploadImageBuilder, get_uploaded_context_path
 from agent.database import JSONEncoderForSQLQueryResult
 from agent.database_physical_backup import DatabasePhysicalBackup
 from agent.database_physical_restore import DatabasePhysicalRestore
@@ -189,9 +190,21 @@ def ping_job():
     }
 
 
+# @dokos: press v2025 uploads the build context, see ContextUploadImageBuilder
+@application.route("/builder/upload/<string:dc_name>", methods=["POST"])
+def upload_build_context_for_image_builder(dc_name: str):
+    filename = f"{dc_name}.tar.gz"
+    request.files["build_context_file"].save(get_uploaded_context_path(filename))
+    return {"filename": filename}
+
+
 @application.route("/builder/build", methods=["POST"])
 def build_image():
     data = request.json
+    # @dokos
+    if data.get("filename"):
+        return {"job": build_image_from_uploaded_context(data)}
+
     image_builder = ImageBuilder(
         image_repository=data.get("image_repository"),
         image_tag=data.get("image_tag"),
@@ -210,6 +223,18 @@ def build_image():
     )
     job = image_builder.run_remote_builder()
     return {"job": job}
+
+
+def build_image_from_uploaded_context(data: dict):
+    return ContextUploadImageBuilder(
+        filename=data.get("filename"),
+        image_repository=data.get("image_repository"),
+        image_tag=data.get("image_tag"),
+        no_cache=data.get("no_cache"),
+        no_push=data.get("no_push"),
+        registry=data.get("registry"),
+        platform=data.get("platform", "linux/amd64"),
+    ).run_remote_builder()
 
 
 @application.route("/builder/capacity", methods=["POST"])
