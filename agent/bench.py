@@ -470,7 +470,11 @@ class Bench(Base):
         private,
         skip_failing_patches,
         skip_migrate=False,
+        site_config_url=None,
+        site_config_blacklist=None,
     ):
+        # @dokos: an encrypted config backup comes as a link: press cannot read it
+        backup_config = self.load_backup_config(site_config_url, site_config_blacklist)
         files = self.download_files(name, database, public, private)
         self.bench_new_site(name, mariadb_root_password, admin_password)
         site = Site(name, self)
@@ -486,6 +490,8 @@ class Bench(Base):
             if site_config:
                 site_config = json.loads(site_config)
                 site.update_config(site_config)
+            if backup_config:
+                site.update_config(backup_config)
         finally:
             self.delete_downloaded_files(files["directory"])
         site.uninstall_unavailable_apps(apps)
@@ -540,6 +546,33 @@ class Bench(Base):
             "private": private_file,
             "public": public_file,
         }
+
+    def load_backup_config(self, url, blacklist=None) -> dict | None:
+        """@dokos: download and decrypt a site config backup, and remove the keys press never restores.
+
+        Not a step on purpose: a step records its return value in the job, and the config
+        holds the site secrets.
+        """
+        if not url:
+            return None
+        download_directory = os.path.join(self.sites_directory, "downloads")
+        os.makedirs(download_directory, exist_ok=True)
+        directory = tempfile.mkdtemp(prefix="agent-config-", dir=download_directory)
+        try:
+            path = decrypt_file(
+                download_file(url, prefix=directory), self.server.config.get("backup_age_identity_file")
+            )
+            with open(path) as f:
+                config = json.load(f)
+        finally:
+            shutil.rmtree(directory, ignore_errors=True)
+        if not isinstance(config, dict):
+            raise AgentException({"traceback": "The site config backup is not a JSON object"})
+        # Same rules as press's _restore_site_config
+        for key in [*(blacklist or []), "db_user"]:
+            config.pop(key, None)
+        config["maintenance_mode"] = 0
+        return config
 
     @step("Delete Downloaded Backup Files")
     def delete_downloaded_files(self, backup_files_directory):
