@@ -264,7 +264,13 @@ class Site(Base):
         private,
         sanitized_config_content,
         skip_failing_patches,
+        site_config_url=None,
+        site_config_blacklist=None,
     ):
+        # @dokos: an encrypted config backup comes as a link: press cannot read it
+        backup_config = self.bench.load_backup_config(site_config_url, site_config_blacklist)
+        if backup_config:
+            sanitized_config_content = {**(sanitized_config_content or {}), **backup_config}
         files = self.bench.download_files(self.name, database, public, private)
         is_database_restoration_required = False
         try:
