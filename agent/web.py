@@ -599,6 +599,8 @@ def new_site_from_backup(bench):
             data.get("private"),
             data.get("skip_failing_patches", False),
             data.get("skip_migrate", False),
+            data.get("site_config_url"),
+            data.get("site_config_blacklist"),
         )
     )
     return {"job": job}
@@ -622,6 +624,8 @@ def restore_site(bench, site):
             data.get("private"),
             data.get("sanitized_config_content"),
             data.get("skip_failing_patches", False),
+            data.get("site_config_url"),
+            data.get("site_config_blacklist"),
         )
     )
     return {"job": job}

@@ -1,6 +1,7 @@
 # @dokos: offsite backups are encrypted with age before upload, and decrypted after download
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import stat
@@ -345,3 +346,67 @@ class TestRealAgeRoundTrip(unittest.TestCase):
                     self.assertEqual(f.read(), b"plain backup content")
                 os.remove(plain)
                 shutil.move(encrypted + ".copy", encrypted)
+
+
+class TestEncryptedConfigBackup(FakeAgeTestCase):
+    def bench(self, config):
+        bench = Bench.__new__(Bench)
+        bench.sites_directory = self.directory
+        bench.server = MagicMock(config=config)
+        return bench
+
+    def fake_config_download(self, url, prefix):
+        source = os.path.join(prefix, "config.json")
+        with open(source, "w") as f:
+            json.dump({"db_name": "_abc", "db_user": "_abc", "encryption_key": "k", "maintenance_mode": 1}, f)
+        encrypted = encrypt_file(source, [OPS_KEY])
+        os.remove(source)
+        return encrypted
+
+    def test_the_config_is_decrypted_and_cleaned_like_press_does(self):
+        identity = self.write("identity.txt", b"identity")
+        bench = self.bench({"backup_age_identity_file": identity})
+
+        with patch("agent.bench.download_file", side_effect=self.fake_config_download):
+            config = bench.load_backup_config("https://s3/x-site_config_backup.json.age", ["db_name"])
+
+        self.assertEqual(config, {"encryption_key": "k", "maintenance_mode": 0})
+        self.assertEqual(os.listdir(os.path.join(self.directory, "downloads")), [])
+
+    def test_no_link_means_no_config(self):
+        self.assertIsNone(self.bench({}).load_backup_config(None))
+
+    def test_a_config_that_cannot_be_decrypted_leaves_nothing_on_disk(self):
+        bench = self.bench({})
+
+        with patch(
+            "agent.bench.download_file", side_effect=self.fake_config_download
+        ), self.assertRaisesRegex(AgentException, "backup_age_identity_file"):
+            bench.load_backup_config("https://s3/x-site_config_backup.json.age")
+
+        self.assertEqual(os.listdir(os.path.join(self.directory, "downloads")), [])
+
+    def test_restore_applies_the_decrypted_config_over_the_one_press_sent(self):
+        site = Site.__new__(Site)
+        site.name = "site.example.com"
+        site.bench = MagicMock()
+        site.bench.load_backup_config.return_value = {"encryption_key": "k", "maintenance_mode": 0}
+        site.bench.download_files.side_effect = RuntimeError("stop after the config")
+        site.update_config = MagicMock()
+
+        with self.assertRaisesRegex(RuntimeError, "stop after the config"):
+            Site.restore_job.__wrapped__(
+                site,
+                [],
+                "root",
+                "admin",
+                "db-url",
+                None,
+                None,
+                {"host_name": "x"},
+                False,
+                "https://s3/config.json.age",
+                ["db_name"],
+            )
+
+        site.bench.load_backup_config.assert_called_once_with("https://s3/config.json.age", ["db_name"])
