@@ -66,6 +66,9 @@ def to_bytes(size_str: str) -> float:
 def download_file(url, prefix):
     """Download file locally under path prefix and return local path"""
     basename = os.path.basename(urlparse(url).path)
+    # @dokos: keep ".age" after the real extension, so the restore knows to decrypt the file
+    age_suffix = ".age" if basename.endswith(".age") else ""
+    basename = basename[: len(basename) - len(age_suffix)]
     ext = ""
     for known in (".sql.gz", ".tar.gz", ".tgz", ".sql", ".gz", ".tar"):
         if basename.endswith(known):
@@ -73,7 +76,7 @@ def download_file(url, prefix):
             break
     if ext and not all(c.isalnum() or c in "._-" for c in ext):
         ext = ""
-    filename = secrets.token_urlsafe(16) + ext
+    filename = secrets.token_urlsafe(16) + ext + age_suffix
     local_filename = os.path.join(prefix, filename)
 
     with open_remote_url(url) as r:

@@ -16,6 +16,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from agent.backup_encryption import encrypt_file, get_age_recipients
 from agent.base import AgentException, Base
 from agent.database import Database
 from agent.job import job, step
@@ -644,22 +645,40 @@ class Site(Base):
     @step("Upload Site Backup to S3")
     def upload_offsite_backup(self, backup_files, offsite, keep_files_locally_after_offsite_backup: bool):
         offsite_files = {}
+        encrypted_files = []
         try:
             bucket, auth, prefix = (
                 offsite["bucket"],
                 offsite["auth"],
                 offsite["path"],
             )
+            # @dokos: encrypt every file before the first upload, so a failure never leaves
+            # a plain object in the bucket (fail closed)
+            recipients = get_age_recipients(offsite)
+            upload_paths = {}
+            for backup_type, backup_file in backup_files.items():
+                upload_paths[backup_type] = backup_file["path"]
+                if recipients:
+                    upload_paths[backup_type] = encrypt_file(backup_file["path"], recipients)
+                    encrypted_files.append(upload_paths[backup_type])
+                    # press keys the Remote File on "file", so it must name the uploaded object
+                    backup_file["file"] = os.path.basename(upload_paths[backup_type])
+                    backup_file["size"] = os.path.getsize(upload_paths[backup_type])
+                    backup_file["encryption"] = "age"
+
             s3 = get_s3_client(auth)
 
-            for backup_file in backup_files.values():
+            for backup_type, backup_file in backup_files.items():
                 file_name = backup_file["file"].split(os.sep)[-1]
                 offsite_path = os.path.join(prefix, file_name)
                 offsite_files[file_name] = offsite_path
 
-                with open(backup_file["path"], "rb") as data:
+                with open(upload_paths[backup_type], "rb") as data:
                     s3.upload_fileobj(data, bucket, offsite_path)
         finally:
+            for path in encrypted_files:
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
             if not keep_files_locally_after_offsite_backup:
                 for backup_file in backup_files.values():
                     with contextlib.suppress(FileNotFoundError):
@@ -1009,6 +1028,8 @@ print(">>>" + frappe.session.sid + "<<<")
         # the dump-to-disk + offsite-upload path, which produces a correct
         # encrypted (`-enc`) offsite backup.
         encrypted = self.backup_encryption_enabled
+        # @dokos: rclone streams the plain dump, so age-encrypted backups go through the disk too
+        encrypted = encrypted or bool(get_age_recipients(offsite))
 
         # Stream straight to S3 only when explicitly requested and a local copy
         # isn't needed (streaming writes no files to disk). Every other case -
