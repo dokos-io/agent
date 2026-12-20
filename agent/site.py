@@ -16,7 +16,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from agent.backup_encryption import encrypt_file, get_age_recipients
+from agent.backup_encryption import encrypt_backup_files, get_age_recipients, remove_encrypted_files
 from agent.base import AgentException, Base
 from agent.database import Database
 from agent.job import job, step
@@ -651,7 +651,7 @@ class Site(Base):
     @step("Upload Site Backup to S3")
     def upload_offsite_backup(self, backup_files, offsite, keep_files_locally_after_offsite_backup: bool):
         offsite_files = {}
-        encrypted_files = []
+        upload_paths = {}
         try:
             bucket, auth, prefix = (
                 offsite["bucket"],
@@ -660,18 +660,7 @@ class Site(Base):
             )
             # @dokos: encrypt every file before the first upload, so a failure never leaves
             # a plain object in the bucket (fail closed)
-            recipients = get_age_recipients(offsite)
-            upload_paths = {}
-            for backup_type, backup_file in backup_files.items():
-                upload_paths[backup_type] = backup_file["path"]
-                if recipients:
-                    upload_paths[backup_type] = encrypt_file(backup_file["path"], recipients)
-                    encrypted_files.append(upload_paths[backup_type])
-                    # press keys the Remote File on "file", so it must name the uploaded object
-                    backup_file["file"] = os.path.basename(upload_paths[backup_type])
-                    backup_file["size"] = os.path.getsize(upload_paths[backup_type])
-                    backup_file["encryption"] = "age"
-
+            upload_paths = encrypt_backup_files(backup_files, offsite)
             s3 = get_s3_client(auth)
 
             for backup_type, backup_file in backup_files.items():
@@ -682,9 +671,7 @@ class Site(Base):
                 with open(upload_paths[backup_type], "rb") as data:
                     s3.upload_fileobj(data, bucket, offsite_path)
         finally:
-            for path in encrypted_files:
-                with contextlib.suppress(FileNotFoundError):
-                    os.remove(path)
+            remove_encrypted_files(upload_paths)
             if not keep_files_locally_after_offsite_backup:
                 for backup_file in backup_files.values():
                     with contextlib.suppress(FileNotFoundError):

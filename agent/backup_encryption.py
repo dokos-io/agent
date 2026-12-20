@@ -52,6 +52,36 @@ def encrypt_file(path: str, recipients: list[str]) -> str:
     return encrypted
 
 
+def encrypt_backup_files(backup_files: dict, offsite: dict | None) -> dict[str, str]:
+    """Encrypt every backup file when the offsite payload has recipients, before any upload.
+
+    Return the path to upload for each backup type. An encrypted entry gets the `.age` name
+    and size in "file" and "size", because press keys the Remote File on "file". The caller
+    removes the `.age` files after the upload (see `remove_encrypted_files`).
+    """
+    recipients = get_age_recipients(offsite)
+    upload_paths = {backup_type: backup_file["path"] for backup_type, backup_file in backup_files.items()}
+    if not recipients:
+        return upload_paths
+    try:
+        for backup_type, backup_file in backup_files.items():
+            upload_paths[backup_type] = encrypt_file(backup_file["path"], recipients)
+    except Exception:
+        remove_encrypted_files(upload_paths)
+        raise
+    for backup_type, backup_file in backup_files.items():
+        backup_file["file"] = os.path.basename(upload_paths[backup_type])
+        backup_file["size"] = os.path.getsize(upload_paths[backup_type])
+        backup_file["encryption"] = "age"
+    return upload_paths
+
+
+def remove_encrypted_files(upload_paths: dict[str, str]):
+    for path in upload_paths.values():
+        if path.endswith(AGE_SUFFIX):
+            _remove(path)
+
+
 def decrypt_file(path: str, identity_file: str | None) -> str:
     """Decrypt a `.age` file next to itself, remove the encrypted file and return the plain path."""
     if not path.endswith(AGE_SUFFIX):

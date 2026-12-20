@@ -6,6 +6,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from agent.backup_encryption import encrypt_backup_files, remove_encrypted_files
 from agent.job import job, step
 from agent.mariadb_client import password_env
 from agent.offsite import get_s3_client
@@ -180,14 +181,19 @@ class SnapshotRecovery(Server):
             offsite["auth"],
             offsite["path"],
         )
-        s3 = get_s3_client(auth)
+        # @dokos: same age encryption as the site backups, before the first upload
+        upload_paths = encrypt_backup_files(backup_files, offsite)
+        try:
+            s3 = get_s3_client(auth)
 
-        for backup_file in backup_files.values():
-            file_name = backup_file["file"].split(os.sep)[-1]
-            offsite_path = os.path.join(prefix, file_name)
-            offsite_files[file_name] = offsite_path
+            for backup_type, backup_file in backup_files.items():
+                file_name = backup_file["file"].split(os.sep)[-1]
+                offsite_path = os.path.join(prefix, file_name)
+                offsite_files[file_name] = offsite_path
 
-            with open(backup_file["path"], "rb") as data:
-                s3.upload_fileobj(data, bucket, offsite_path)
+                with open(upload_paths[backup_type], "rb") as data:
+                    s3.upload_fileobj(data, bucket, offsite_path)
+        finally:
+            remove_encrypted_files(upload_paths)
 
         return offsite_files
