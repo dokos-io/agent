@@ -1,0 +1,347 @@
+# @dokos: offsite backups are encrypted with age before upload, and decrypted after download
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import textwrap
+import unittest
+from unittest.mock import MagicMock, PropertyMock, patch
+
+from agent.backup_encryption import decrypt_file, encrypt_file, get_age_recipients
+from agent.bench import Bench
+from agent.exceptions import AgentException
+from agent.site import Site
+
+OPS_KEY = "age1" + "q" * 58
+ESCROW_KEY = "age1" + "p" * 58
+BUCKET = "backups"
+
+# Stands in for the age binary: "encrypts" by prefixing a header and reversing the bytes,
+# and logs its argv so a test can check the recipients it got.
+FAKE_AGE = textwrap.dedent(
+    """\
+    #!/usr/bin/env python3
+    import os, sys
+    args = sys.argv[1:]
+    with open(os.environ["FAKE_AGE_LOG"], "a") as log:
+        log.write(" ".join(args) + "\\n")
+    if os.environ.get("FAKE_AGE_FAIL"):
+        sys.stderr.write("age: error: simulated failure\\n")
+        sys.exit(1)
+    output, source = args[args.index("--output") + 1], args[-1]
+    data = open(source, "rb").read()
+    header = b"age-encryption.org/v1\\n"
+    if "--decrypt" in args:
+        if not data.startswith(header):
+            sys.exit("age: error: not an age file")
+        data = data[len(header):][::-1]
+    else:
+        data = header + data[::-1]
+    open(output, "wb").write(data)
+    """
+)
+
+
+class FakeAgeTestCase(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        bin_directory = os.path.join(self.directory, "bin")
+        os.mkdir(bin_directory)
+        age = os.path.join(bin_directory, "age")
+        with open(age, "w") as f:
+            f.write(FAKE_AGE)
+        os.chmod(age, os.stat(age).st_mode | stat.S_IEXEC)
+        self.age_log = os.path.join(self.directory, "age.log")
+        environment = {
+            "PATH": bin_directory + os.pathsep + os.environ["PATH"],
+            "FAKE_AGE_LOG": self.age_log,
+        }
+        patcher = patch.dict(os.environ, environment)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(shutil.rmtree, self.directory)
+
+    def write(self, name, content=b"plain backup content"):
+        path = os.path.join(self.directory, name)
+        with open(path, "wb") as f:
+            f.write(content)
+        return path
+
+
+class TestAgeRecipients(unittest.TestCase):
+    def test_no_offsite_or_no_recipients_means_no_encryption(self):
+        self.assertEqual(get_age_recipients(None), [])
+        self.assertEqual(get_age_recipients({"bucket": BUCKET}), [])
+        self.assertEqual(get_age_recipients({"age_recipients": []}), [])
+
+    def test_recipients_come_as_a_list_or_as_lines(self):
+        self.assertEqual(get_age_recipients({"age_recipients": [OPS_KEY, ESCROW_KEY]}), [OPS_KEY, ESCROW_KEY])
+        self.assertEqual(
+            get_age_recipients({"age_recipients": f"{OPS_KEY}\n {ESCROW_KEY}\n"}), [OPS_KEY, ESCROW_KEY]
+        )
+
+    def test_a_value_that_is_not_a_public_key_fails_without_showing_it(self):
+        private_key = "AGE-SECRET-KEY-1" + "X" * 58
+        with self.assertRaises(AgentException) as raised:
+            get_age_recipients({"age_recipients": [OPS_KEY, private_key]})
+        self.assertNotIn(private_key, str(raised.exception.data))
+
+
+class TestEncryptAndDecryptFile(FakeAgeTestCase):
+    def test_encrypt_writes_an_age_file_for_every_recipient(self):
+        source = self.write("site-database.sql.gz")
+
+        encrypted = encrypt_file(source, [OPS_KEY, ESCROW_KEY])
+
+        self.assertEqual(encrypted, source + ".age")
+        with open(encrypted, "rb") as f:
+            self.assertTrue(f.read().startswith(b"age-encryption.org/v1\n"))
+        with open(self.age_log) as f:
+            argv = f.read().split()
+        self.assertEqual(argv.count("--recipient"), 2)
+        self.assertIn(OPS_KEY, argv)
+        self.assertIn(ESCROW_KEY, argv)
+
+    def test_encrypt_failure_raises_and_leaves_no_partial_file(self):
+        source = self.write("site-database.sql.gz")
+
+        with patch.dict(os.environ, {"FAKE_AGE_FAIL": "1"}), self.assertRaisesRegex(
+            AgentException, "could not encrypt"
+        ):
+            encrypt_file(source, [OPS_KEY])
+
+        self.assertFalse(os.path.exists(source + ".age"))
+
+    def test_encrypt_without_age_binary_fails(self):
+        source = self.write("site-database.sql.gz")
+
+        with patch.dict(os.environ, {"PATH": ""}), self.assertRaisesRegex(AgentException, "age binary"):
+            encrypt_file(source, [OPS_KEY])
+
+    def test_decrypt_restores_the_plain_file_and_removes_the_age_file(self):
+        source = self.write("site-database.sql.gz")
+        encrypted = encrypt_file(source, [OPS_KEY])
+        os.remove(source)
+        identity = self.write("identity.txt", b"identity")
+
+        plain = decrypt_file(encrypted, identity)
+
+        self.assertEqual(plain, source)
+        with open(plain, "rb") as f:
+            self.assertEqual(f.read(), b"plain backup content")
+        self.assertFalse(os.path.exists(encrypted))
+
+    def test_decrypt_leaves_a_plain_file_alone(self):
+        source = self.write("site-database.sql.gz")
+        self.assertEqual(decrypt_file(source, None), source)
+
+    def test_decrypt_without_identity_file_fails(self):
+        encrypted = self.write("site-database.sql.gz.age")
+        for identity in (None, os.path.join(self.directory, "missing.txt")):
+            with self.subTest(identity=identity), self.assertRaisesRegex(
+                AgentException, "backup_age_identity_file"
+            ):
+                decrypt_file(encrypted, identity)
+
+
+class FakeS3:
+    def __init__(self):
+        self.objects = {}
+
+    def upload_fileobj(self, data, bucket, key):
+        self.objects[(bucket, key)] = data.read()
+
+
+class TestEncryptedOffsiteUpload(FakeAgeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.s3 = FakeS3()
+        patcher = patch("agent.site.get_s3_client", return_value=self.s3)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.site = Site.__new__(Site)
+
+    def offsite(self, recipients=None):
+        auth = {"ACCESS_KEY": "access", "SECRET_KEY": "secret", "REGION": "us-east-1"}
+        offsite = {"bucket": BUCKET, "auth": auth, "path": "site.example.com/2026-12-20"}
+        if recipients is not None:
+            offsite["age_recipients"] = recipients
+        return offsite
+
+    def backup_files(self):
+        files = {}
+        for backup_type, name in (
+            ("database", "20261220_site-database.sql.gz"),
+            ("site_config", "20261220_site-site_config_backup.json"),
+        ):
+            path = self.write(name, b'{"db_password": "secret"}')
+            files[backup_type] = {"path": path, "file": name, "size": os.path.getsize(path)}
+        return files
+
+    def upload(self, backup_files, offsite, keep=False):
+        return Site.upload_offsite_backup.__wrapped__(self.site, backup_files, offsite, keep)
+
+    def bucket_objects(self):
+        return {key: content for (bucket, key), content in self.s3.objects.items() if bucket == BUCKET}
+
+    def test_only_encrypted_objects_reach_the_bucket(self):
+        backup_files = self.backup_files()
+
+        offsite_files = self.upload(backup_files, self.offsite([OPS_KEY, ESCROW_KEY]))
+
+        objects = self.bucket_objects()
+        self.assertEqual(
+            sorted(objects),
+            [
+                "site.example.com/2026-12-20/20261220_site-database.sql.gz.age",
+                "site.example.com/2026-12-20/20261220_site-site_config_backup.json.age",
+            ],
+        )
+        for content in objects.values():
+            self.assertNotIn(b"db_password", content)
+        # press keys each Remote File on "file" and looks it up in the offsite map
+        for backup in backup_files.values():
+            self.assertTrue(backup["file"].endswith(".age"))
+            self.assertEqual(backup["encryption"], "age")
+            self.assertIn(backup["file"], offsite_files)
+        self.assertEqual(sorted(os.listdir(self.directory)), ["age.log", "bin"])
+
+    def test_keep_locally_keeps_the_plain_files_and_drops_the_encrypted_copies(self):
+        backup_files = self.backup_files()
+
+        self.upload(backup_files, self.offsite([OPS_KEY]), keep=True)
+
+        for backup in backup_files.values():
+            self.assertTrue(os.path.exists(backup["path"]))
+            self.assertFalse(os.path.exists(backup["path"] + ".age"))
+
+    def test_encryption_failure_uploads_nothing(self):
+        backup_files = self.backup_files()
+
+        with patch.dict(os.environ, {"FAKE_AGE_FAIL": "1"}), self.assertRaises(AgentException):
+            self.upload(backup_files, self.offsite([OPS_KEY]))
+
+        self.assertEqual(self.bucket_objects(), {})
+
+    def test_without_recipients_the_upload_is_unchanged(self):
+        backup_files = self.backup_files()
+
+        self.upload(backup_files, self.offsite())
+
+        self.assertEqual(
+            sorted(self.bucket_objects()),
+            [
+                "site.example.com/2026-12-20/20261220_site-database.sql.gz",
+                "site.example.com/2026-12-20/20261220_site-site_config_backup.json",
+            ],
+        )
+        self.assertFalse(os.path.exists(self.age_log))
+
+
+class TestEncryptedBackupIsNotStreamed(unittest.TestCase):
+    def test_age_recipients_send_the_backup_through_the_disk(self):
+        site = Site.__new__(Site)
+        site.backup = MagicMock(return_value={"database": {}})
+        site.upload_offsite_backup = MagicMock(return_value={})
+        offsite = {"bucket": BUCKET, "auth": {}, "path": "p", "age_recipients": [OPS_KEY]}
+
+        with patch.object(Site, "backup_encryption_enabled", new_callable=PropertyMock, return_value=False):
+            Site.backup_job.__wrapped__(site, with_files=False, offsite=offsite, stream=True)
+
+        site.backup.assert_called_once_with(False)
+        site.upload_offsite_backup.assert_called_once()
+
+
+class TestDownloadDecryptsBackups(FakeAgeTestCase):
+    def bench(self, config):
+        bench = Bench.__new__(Bench)
+        bench.sites_directory = self.directory
+        bench.server = MagicMock(config=config)
+        return bench
+
+    def fake_download(self, url, prefix):
+        name = os.path.basename(url).removesuffix(".age")
+        source = self.write("remote-" + name)
+        downloaded = encrypt_file(source, [OPS_KEY]) if url.endswith(".age") else source
+        target = os.path.join(prefix, os.path.basename(downloaded))
+        shutil.move(downloaded, target)
+        if os.path.exists(source):
+            os.remove(source)
+        return target
+
+    def test_encrypted_files_are_decrypted_before_restore(self):
+        identity = self.write("identity.txt", b"identity")
+        bench = self.bench({"backup_age_identity_file": identity})
+
+        with patch("agent.bench.download_file", side_effect=self.fake_download):
+            files = Bench.download_files.__wrapped__(
+                bench, "site", "https://s3/x-database.sql.gz.age", "https://s3/x-files.tar", None
+            )
+
+        self.assertTrue(files["database"].endswith("database.sql.gz"))
+        with open(files["database"], "rb") as f:
+            self.assertEqual(f.read(), b"plain backup content")
+        self.assertTrue(files["public"].endswith("files.tar"))
+        self.assertEqual(files["private"], "")
+
+    def test_encrypted_backup_without_identity_fails(self):
+        bench = self.bench({})
+
+        with patch("agent.bench.download_file", side_effect=self.fake_download), self.assertRaisesRegex(
+            AgentException, "backup_age_identity_file"
+        ):
+            Bench.download_files.__wrapped__(bench, "site", "https://s3/x-database.sql.gz.age", None, None)
+
+        self.assertEqual(os.listdir(os.path.join(self.directory, "downloads")), [])
+
+    def test_a_failed_decrypt_removes_the_files_already_decrypted(self):
+        identity = self.write("identity.txt", b"identity")
+        bench = self.bench({"backup_age_identity_file": identity})
+        real_decrypt = decrypt_file
+
+        def decrypt_then_fail(path, identity_file):
+            if "files.tar" in path:
+                raise AgentException({"traceback": "simulated failure"})
+            return real_decrypt(path, identity_file)
+
+        with patch("agent.bench.download_file", side_effect=self.fake_download), patch(
+            "agent.bench.decrypt_file", side_effect=decrypt_then_fail
+        ), self.assertRaises(AgentException):
+            Bench.download_files.__wrapped__(
+                bench, "site", "https://s3/x-database.sql.gz.age", "https://s3/x-files.tar.age", None
+            )
+
+        self.assertEqual(os.listdir(os.path.join(self.directory, "downloads")), [])
+
+
+@unittest.skipUnless(shutil.which("age") and shutil.which("age-keygen"), "the age binaries are not installed")
+class TestRealAgeRoundTrip(unittest.TestCase):
+    def test_a_file_encrypted_to_two_recipients_opens_with_either_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            identities = []
+            recipients = []
+            for name in ("ops", "escrow"):
+                identity = os.path.join(directory, f"{name}.txt")
+                subprocess.run(["age-keygen", "-o", identity], check=True, capture_output=True)
+                recipients.append(
+                    subprocess.run(
+                        ["age-keygen", "-y", identity], check=True, capture_output=True, text=True
+                    ).stdout.strip()
+                )
+                identities.append(identity)
+            source = os.path.join(directory, "site-database.sql.gz")
+            with open(source, "wb") as f:
+                f.write(b"plain backup content")
+
+            encrypted = encrypt_file(source, recipients)
+            os.remove(source)
+            for identity in identities:
+                shutil.copy(encrypted, encrypted + ".copy")
+                plain = decrypt_file(encrypted, identity)
+                with open(plain, "rb") as f:
+                    self.assertEqual(f.read(), b"plain backup content")
+                os.remove(plain)
+                shutil.move(encrypted + ".copy", encrypted)
