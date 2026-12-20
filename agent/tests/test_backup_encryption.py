@@ -15,6 +15,7 @@ from agent.backup_encryption import decrypt_file, encrypt_file, get_age_recipien
 from agent.bench import Bench
 from agent.exceptions import AgentException
 from agent.site import Site
+from agent.snapshot_recovery import SnapshotRecovery
 
 OPS_KEY = "age1" + "q" * 58
 ESCROW_KEY = "age1" + "p" * 58
@@ -226,6 +227,19 @@ class TestEncryptedOffsiteUpload(FakeAgeTestCase):
             self.upload(backup_files, self.offsite([OPS_KEY]))
 
         self.assertEqual(self.bucket_objects(), {})
+
+    def test_snapshot_backups_are_encrypted_too(self):
+        recovery = SnapshotRecovery.__new__(SnapshotRecovery)
+        backup_files = self.backup_files()
+
+        with patch("agent.snapshot_recovery.get_s3_client", return_value=self.s3):
+            offsite_files = SnapshotRecovery.upload_backup_files_to_s3.__wrapped__(
+                recovery, backup_files, self.offsite([OPS_KEY])
+            )
+
+        self.assertTrue(all(key.endswith(".age") for key in self.bucket_objects()))
+        self.assertTrue(all(name.endswith(".age") for name in offsite_files))
+        self.assertFalse(any(name.endswith(".age") for name in os.listdir(self.directory)))
 
     def test_without_recipients_the_upload_is_unchanged(self):
         backup_files = self.backup_files()
