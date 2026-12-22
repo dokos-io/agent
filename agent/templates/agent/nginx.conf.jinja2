@@ -67,6 +67,32 @@ server {
     }
 	{% endif %}
 
+	{% if sso_forward_auth and (monitor or log) %}
+	{# @dokos: authentik embedded outpost, reached through sso.dokos.io (plan 07) #}
+	location /outpost.goauthentik.io {
+		# IPv4 only: the IdP trusts this host by its IPv4 address.
+		resolver 1.1.1.1 8.8.8.8 valid=300s ipv6=off;
+		set $sso_upstream {{ sso_forward_auth }};
+		proxy_pass https://$sso_upstream$uri$is_args$args;
+		proxy_ssl_server_name on;
+		proxy_ssl_name {{ sso_forward_auth }};
+		proxy_set_header Host {{ sso_forward_auth }};
+		proxy_set_header X-Forwarded-Host $host;
+		proxy_set_header X-Forwarded-For $remote_addr;
+		proxy_set_header X-Original-URL $scheme://$http_host$request_uri;
+		proxy_pass_request_body off;
+		proxy_set_header Content-Length "";
+		auth_request_set $sso_cookie $upstream_http_set_cookie;
+		add_header Set-Cookie $sso_cookie;
+	}
+
+	location @sso_signin {
+		internal;
+		add_header Set-Cookie $sso_cookie;
+		return 302 /outpost.goauthentik.io/start?rd=$scheme://$http_host$request_uri;
+	}
+	{% endif %}
+
 	location /agent/ {
 		proxy_http_version 1.1;
 		proxy_cache_bypass $http_upgrade;
@@ -232,8 +258,19 @@ server {
 	}
 
 	location /grafana {
+		{% if sso_forward_auth %}
+		{# @dokos: SSO forward-auth (plan 07), set sso_forward_auth in config.json #}
+		auth_request /outpost.goauthentik.io/auth/nginx;
+		error_page 401 = @sso_signin;
+		auth_request_set $sso_cookie $upstream_http_set_cookie;
+		add_header Set-Cookie $sso_cookie;
+		# Always overwrite: Grafana auth.proxy trusts this header.
+		auth_request_set $sso_email $upstream_http_x_authentik_email;
+		proxy_set_header X-WEBAUTH-USER $sso_email;
+		{% else %}
 		auth_basic "Grafana UI";
 		auth_basic_user_file /home/frappe/agent/nginx/grafana-ui.htpasswd;
+		{% endif %}
 
 		proxy_pass http://127.0.0.1:3000/grafana;
 
@@ -248,6 +285,10 @@ server {
 			proxy_set_header Upgrade $http_upgrade;
 			proxy_set_header Connection $connection_upgrade;
 			proxy_set_header Host $http_host;
+			{% if sso_forward_auth %}
+			# proxy_set_header here drops the parent's: set the user header again.
+			proxy_set_header X-WEBAUTH-USER $sso_email;
+			{% endif %}
 			proxy_pass http://127.0.0.1:3000/grafana;
 		}
 	}
@@ -259,8 +300,19 @@ server {
 	{% elif log %}
 
 	location /kibana/ {
+		{% if sso_forward_auth %}
+		{# @dokos: SSO forward-auth (plan 07), set sso_forward_auth in config.json #}
+		auth_request /outpost.goauthentik.io/auth/nginx;
+		error_page 401 = @sso_signin;
+		auth_request_set $sso_cookie $upstream_http_set_cookie;
+		add_header Set-Cookie $sso_cookie;
+		# Always overwrite: Grafana auth.proxy trusts this header.
+		auth_request_set $sso_email $upstream_http_x_authentik_email;
+		proxy_set_header X-WEBAUTH-USER $sso_email;
+		{% else %}
 		auth_basic "Kibana";
 		auth_basic_user_file /home/frappe/agent/nginx/kibana.htpasswd;
+		{% endif %}
 
 		proxy_set_header Upgrade $http_upgrade;
 		proxy_set_header Connection "upgrade";
