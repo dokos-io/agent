@@ -1279,6 +1279,7 @@ class Server(Base):
                 "tls_protocols": self.config.get("tls_protocols"),
                 "press_url": self.config.get("press_url"),
                 "elasticsearch_htpasswd": self.config.get("elasticsearch_htpasswd"),  # @dokos
+                "sso_forward_auth": self.config.get("sso_forward_auth"),  # @dokos: IdP host, e.g. sso.dokos.io
                 "agent_upstream_routing": self.config.get("agent_upstream_routing", False),  # @dokos
             },
             agent_nginx_config,
