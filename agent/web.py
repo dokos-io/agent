@@ -788,6 +788,18 @@ def backup_site(bench, site):
     return {"job": job}
 
 
+@application.route("/benches/<string:bench>/sites/<string:site>/backup/download", methods=["POST"])
+@validate_bench_and_site
+def prepare_backup_download(bench, site):
+    """@dokos: decrypt encrypted backup files into a short-lived download bucket"""
+    data = request.json or {}
+    files, destination = data.get("files"), data.get("destination")
+    if not files or not destination:
+        return jsonify({"message": "files and destination are required"}), 400
+    job = Server().benches[bench].sites[site].prepare_backup_download_job(files, destination)
+    return {"job": job}
+
+
 @application.route("/benches/<string:bench>/sites/<string:site>/fix_global_search", methods=["POST"])
 @validate_bench_and_site
 def fix_global_search(bench, site):
