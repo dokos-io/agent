@@ -17,6 +17,7 @@ from agent.backup_encryption import (
     encrypt_file,
     get_age_recipients,
     get_identity_file,
+    prepare_download,
 )
 from agent.bench import Bench
 from agent.exceptions import AgentException
@@ -161,6 +162,10 @@ class FakeS3:
 
     def upload_fileobj(self, data, bucket, key):
         self.objects[(bucket, key)] = data.read()
+
+    def upload_file(self, path, bucket, key):
+        with open(path, "rb") as data:
+            self.upload_fileobj(data, bucket, key)
 
 
 class TestEncryptedOffsiteUpload(FakeAgeTestCase):
@@ -448,3 +453,69 @@ class TestEncryptedConfigBackup(FakeAgeTestCase):
             )
 
         site.bench.load_backup_config.assert_called_once_with("https://s3/config.json.age", ["db_name"])
+
+
+class TestPrepareBackupDownload(FakeAgeTestCase):
+    def setUp(self):
+        super().setUp()
+        self.s3 = FakeS3()
+        patcher = patch("agent.offsite.get_s3_client", return_value=self.s3)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.identity = self.write("identity.txt", b"identity")
+        self.work = os.path.join(self.directory, "downloads")
+        os.mkdir(self.work)
+        self.destination = {"bucket": "downloads", "auth": {"ACCESS_KEY": "a", "SECRET_KEY": "s"}}
+
+    def fake_download(self, url, prefix):
+        if "broken" in url:
+            raise OSError("download failed")
+        source = self.write("remote", b"plain backup content")
+        encrypted = encrypt_file(source, [OPS_KEY])
+        os.remove(source)
+        target = os.path.join(prefix, os.path.basename(url))
+        shutil.move(encrypted, target)
+        return target
+
+    def prepare(self, files):
+        with patch("agent.utils.download_file", side_effect=self.fake_download):
+            return prepare_download(files, self.destination, self.identity, self.work)
+
+    def test_plain_copies_reach_the_download_bucket(self):
+        files = [
+            {"url": "https://s3/x-database.sql.gz.age", "key": "site/b1/x-database.sql.gz"},
+            {"url": "https://s3/x-files.tar.age", "key": "site/b1/x-files.tar"},
+        ]
+
+        prepared = self.prepare(files)
+
+        self.assertEqual([file["key"] for file in prepared], [file["key"] for file in files])
+        self.assertEqual(prepared[0]["size"], len(b"plain backup content"))
+        self.assertEqual(self.s3.objects[("downloads", "site/b1/x-files.tar")], b"plain backup content")
+
+    def test_no_decrypted_file_stays_on_the_server(self):
+        self.prepare([{"url": "https://s3/x-database.sql.gz.age", "key": "k"}])
+        self.assertEqual(os.listdir(self.work), [])
+
+    def test_a_failure_removes_the_files_already_decrypted(self):
+        files = [
+            {"url": "https://s3/x-database.sql.gz.age", "key": "k1"},
+            {"url": "https://s3/broken-files.tar.age", "key": "k2"},
+        ]
+        with self.assertRaises(OSError):
+            self.prepare(files)
+        self.assertEqual(os.listdir(self.work), [])
+
+    def test_the_site_step_uses_the_server_identity_and_the_bench_downloads(self):
+        site = Site.__new__(Site)
+        site.bench = MagicMock(sites_directory=self.directory)
+        site.bench.server = MagicMock(config={"backup_age_identity_file": self.identity})
+        with patch("agent.site.prepare_download", return_value=[{"key": "k", "size": 1}]) as prepare:
+            result = Site.prepare_backup_download.__wrapped__(
+                site, [{"url": "u", "key": "k"}], self.destination
+            )
+
+        self.assertEqual(result, {"files": [{"key": "k", "size": 1}]})
+        prepare.assert_called_once_with(
+            [{"url": "u", "key": "k"}], self.destination, self.identity, self.work
+        )

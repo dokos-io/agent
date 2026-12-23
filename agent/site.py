@@ -16,7 +16,13 @@ from urllib.parse import urlparse
 
 import requests
 
-from agent.backup_encryption import encrypt_backup_files, get_age_recipients, remove_encrypted_files
+from agent.backup_encryption import (
+    encrypt_backup_files,
+    get_age_recipients,
+    get_identity_file,
+    prepare_download,
+    remove_encrypted_files,
+)
 from agent.base import AgentException, Base
 from agent.database import Database
 from agent.job import job, step
@@ -678,6 +684,19 @@ class Site(Base):
                         os.remove(backup_file["path"])
 
         return offsite_files
+
+    @job("Prepare Backup Download")
+    def prepare_backup_download_job(self, files: list[dict], destination: dict):
+        return self.prepare_backup_download(files, destination)
+
+    @step("Prepare Backup Download")
+    def prepare_backup_download(self, files: list[dict], destination: dict):
+        """@dokos: a customer cannot open an encrypted backup, so press asks for a plain copy
+        in a bucket that deletes it after a day. The step records keys and sizes only."""
+        download_directory = os.path.join(self.bench.sites_directory, "downloads")
+        os.makedirs(download_directory, exist_ok=True)
+        identity_file = get_identity_file(self.bench.server)
+        return {"files": prepare_download(files, destination, identity_file, download_directory)}
 
     @step("Enable Maintenance Mode")
     def enable_maintenance_mode(self):
