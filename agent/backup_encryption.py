@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shutil
 import subprocess
+import tempfile
 
 from agent.exceptions import AgentException
 
@@ -115,6 +117,31 @@ def decrypt_file(path: str, identity_file: str | None) -> str:
     )
     _remove(path)
     return plain
+
+
+def prepare_download(files: list[dict], destination: dict, identity_file: str, directory: str) -> list[dict]:
+    """Decrypt encrypted backup files and upload plain copies that the customer can download.
+
+    Each item of `files` holds `url`, the download link of the `.age` object, and `key`, the
+    object key of the plain copy. `destination` holds `bucket` and `auth` of the download
+    bucket, which deletes its objects after a day. Return the key and size of each copy.
+    The decrypted files are removed from the server, also when a file fails.
+    """
+    from agent.offsite import get_s3_client
+    from agent.utils import download_file
+
+    work_directory = tempfile.mkdtemp(prefix="agent-backup-download-", dir=directory)
+    try:
+        s3 = get_s3_client(destination["auth"])
+        prepared = []
+        for file in files:
+            plain = decrypt_file(download_file(file["url"], prefix=work_directory), identity_file)
+            s3.upload_file(plain, destination["bucket"], file["key"])
+            prepared.append({"key": file["key"], "size": os.path.getsize(plain)})
+            _remove(plain)
+        return prepared
+    finally:
+        shutil.rmtree(work_directory, ignore_errors=True)
 
 
 def _run(command: list[str], output: str, action: str):
