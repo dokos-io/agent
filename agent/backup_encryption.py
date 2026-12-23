@@ -3,7 +3,8 @@
 Press sends `age_recipients` (age public keys) in the offsite payload. Each backup file is
 then encrypted to all recipients before it leaves the server, and only the `.age` file is
 uploaded. The servers hold public keys only for the upload. A restore decrypts the downloaded
-files with the identity file named in the agent config (`backup_age_identity_file`).
+files with the identity file named in the agent config (`backup_age_identity_file`), or with
+the default identity file `secrets/backup-age-identity` in the agent directory.
 
 Fail closed: when recipients are set and encryption fails, the backup job fails. A plain
 file is never uploaded in its place.
@@ -19,6 +20,18 @@ from agent.exceptions import AgentException
 
 AGE_SUFFIX = ".age"
 RECIPIENT_PREFIX = "age1"
+DEFAULT_IDENTITY_FILE = os.path.join("secrets", "backup-age-identity")
+
+
+def get_identity_file(server) -> str:
+    """Return the identity file that decrypts backups on this server.
+
+    `agent setup config` writes a new config.json without `backup_age_identity_file`, so the
+    default file in the agent directory keeps restores working after it.
+    """
+    return server.config.get("backup_age_identity_file") or os.path.join(
+        server.directory, DEFAULT_IDENTITY_FILE
+    )
 
 
 def get_age_recipients(offsite: dict | None) -> list[str]:
@@ -89,8 +102,9 @@ def decrypt_file(path: str, identity_file: str | None) -> str:
     if not identity_file or not os.path.isfile(identity_file):
         raise AgentException(
             {
-                "traceback": "This backup is encrypted, but the agent config has no readable "
-                "backup_age_identity_file to decrypt it"
+                "traceback": "This backup is encrypted, but the agent has no readable identity file "
+                "to decrypt it (backup_age_identity_file in the agent config, or "
+                f"{DEFAULT_IDENTITY_FILE} in the agent directory)"
             }
         )
     plain = path[: -len(AGE_SUFFIX)]
