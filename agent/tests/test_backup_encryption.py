@@ -11,7 +11,13 @@ import textwrap
 import unittest
 from unittest.mock import MagicMock, PropertyMock, patch
 
-from agent.backup_encryption import decrypt_file, encrypt_file, get_age_recipients
+from agent.backup_encryption import (
+    DEFAULT_IDENTITY_FILE,
+    decrypt_file,
+    encrypt_file,
+    get_age_recipients,
+    get_identity_file,
+)
 from agent.bench import Bench
 from agent.exceptions import AgentException
 from agent.site import Site
@@ -274,7 +280,7 @@ class TestDownloadDecryptsBackups(FakeAgeTestCase):
     def bench(self, config):
         bench = Bench.__new__(Bench)
         bench.sites_directory = self.directory
-        bench.server = MagicMock(config=config)
+        bench.server = MagicMock(config=config, directory=self.directory)
         return bench
 
     def fake_download(self, url, prefix):
@@ -311,6 +317,24 @@ class TestDownloadDecryptsBackups(FakeAgeTestCase):
             Bench.download_files.__wrapped__(bench, "site", "https://s3/x-database.sql.gz.age", None, None)
 
         self.assertEqual(os.listdir(os.path.join(self.directory, "downloads")), [])
+
+    def test_the_default_identity_file_is_used_when_the_config_has_none(self):
+        os.makedirs(os.path.join(self.directory, "secrets"))
+        self.write(DEFAULT_IDENTITY_FILE, b"identity")
+        bench = self.bench({})
+
+        with patch("agent.bench.download_file", side_effect=self.fake_download):
+            files = Bench.download_files.__wrapped__(
+                bench, "site", "https://s3/x-database.sql.gz.age", None, None
+            )
+
+        self.assertTrue(files["database"].endswith("database.sql.gz"))
+
+    def test_the_config_value_wins_over_the_default_identity_file(self):
+        server = MagicMock(config={"backup_age_identity_file": "/etc/age/ops.txt"}, directory="/agent")
+        self.assertEqual(get_identity_file(server), "/etc/age/ops.txt")
+        server.config = {}
+        self.assertEqual(get_identity_file(server), "/agent/secrets/backup-age-identity")
 
     def test_a_failed_decrypt_removes_the_files_already_decrypted(self):
         identity = self.write("identity.txt", b"identity")
@@ -366,7 +390,7 @@ class TestEncryptedConfigBackup(FakeAgeTestCase):
     def bench(self, config):
         bench = Bench.__new__(Bench)
         bench.sites_directory = self.directory
-        bench.server = MagicMock(config=config)
+        bench.server = MagicMock(config=config, directory=self.directory)
         return bench
 
     def fake_config_download(self, url, prefix):
