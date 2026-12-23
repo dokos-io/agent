@@ -24,7 +24,7 @@ import requests
 
 from agent import code_reader
 from agent.app import App
-from agent.backup_encryption import decrypt_file
+from agent.backup_encryption import decrypt_file, get_identity_file
 from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.job import JOB_ID_VARIABLE, job, record_job_container, step
@@ -530,7 +530,7 @@ class Bench(Base):
             private_file = download_file(private_url, prefix=directory) if private_url else ""
             public_file = download_file(public_url, prefix=directory) if public_url else ""
             # @dokos: offsite backups encrypted with age are decrypted before bench restore sees them
-            identity_file = self.server.config.get("backup_age_identity_file")
+            identity_file = get_identity_file(self.server)
             database_file, private_file, public_file = (
                 decrypt_file(path, identity_file) if path else path
                 for path in (database_file, private_file, public_file)
@@ -559,9 +559,7 @@ class Bench(Base):
         os.makedirs(download_directory, exist_ok=True)
         directory = tempfile.mkdtemp(prefix="agent-config-", dir=download_directory)
         try:
-            path = decrypt_file(
-                download_file(url, prefix=directory), self.server.config.get("backup_age_identity_file")
-            )
+            path = decrypt_file(download_file(url, prefix=directory), get_identity_file(self.server))
             with open(path) as f:
                 config = json.load(f)
         finally:
