@@ -15,7 +15,9 @@ class TestSiteCommandArguments(unittest.TestCase):
     def setUp(self):
         self.site = Site.__new__(Site)
         self.site.name = "test.local"
+        self.site.database = "_test"
         self.site.bench = MagicMock()
+        self.site.bench.config = {"redis_cache": "redis://localhost:13000"}
         self.site.bench.docker_execute.return_value = {"output": ""}
 
     def call(self, method, *args):
@@ -35,3 +37,9 @@ class TestSiteCommandArguments(unittest.TestCase):
             with self.subTest(method=method):
                 self.site.bench.docker_execute.reset_mock()
                 self.assertIn(VALUE, self.call(method, *args)[0])
+
+    def test_redis_keys_stay_one_argument(self):
+        self.site.bench.docker_execute.return_value = {"output": VALUE}
+        _, get, delete = self.call("reset_site_usage")
+        self.assertEqual(get[-2:], ["GET", VALUE])
+        self.assertEqual(delete[-2:], ["DEL", VALUE])
