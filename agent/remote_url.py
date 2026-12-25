@@ -98,8 +98,8 @@ class _PinnedIPAdapter(HTTPAdapter):
         request.url = urlunsplit(parts._replace(netloc=_authority(self.ip, parts.port)))
         return super().send(request, stream, timeout, verify, cert, proxies)
 
-    def get_connection(self, url, proxies=None):
-        pool = super().get_connection(url, proxies)
+    def get_connection_with_tls_context(self, request, verify, proxies=None, cert=None):
+        pool = super().get_connection_with_tls_context(request, verify, proxies=proxies, cert=cert)
         if self.is_https and isinstance(pool, HTTPSConnectionPool):
             # urllib3 sends this name for SNI and checks the certificate against it
             pool.conn_kw["server_hostname"] = self.hostname

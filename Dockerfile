@@ -1,4 +1,4 @@
-FROM python:3.7-slim
+FROM python:3.10-slim
 
 RUN useradd -ms /bin/bash frappe
 USER frappe
