@@ -476,6 +476,10 @@ class ValidationManager(Base, JobMixin):
             if not actual or sv.Version(actual) in sv.SimpleSpec(expected):
                 continue
 
+            # @dokos: lms declares payments <1.0.0, but works with the Dokos payments versions
+            if (app, dep_app, expected) == ("lms", "payments", ">=0.0.1,<1.0.0"):
+                continue
+
             # @dokos: Dodock and Dokos ERPNext majors are 11 below upstream (Dodock 6 = Frappe 17)
             frappe_version = dodock_to_frappe_version(actual)
             if dep_app in ["frappe", "erpnext"] and frappe_version in sv.SimpleSpec(expected):
