@@ -48,12 +48,12 @@ class TestCheckVersion(unittest.TestCase):
 class TestDodockVersionOffset(unittest.TestCase):
     """Dodock and Dokos ERPNext report a major 11 below the Frappe/ERPNext version apps declare."""
 
-    def check(self, dep_app, actual, expected):
+    def check(self, dep_app, actual, expected, app="hrms"):
         from agent.builder import ValidationManager
 
         manager = ValidationManager.__new__(ValidationManager)
         with patch.object(ValidationManager, "_get_app_version", return_value=actual):
-            manager._check_frappe_dependencies("hrms", {dep_app: expected})
+            manager._check_frappe_dependencies(app, {dep_app: expected})
 
     def test_dodock_matches_the_frappe_range(self):
         self.check("frappe", "6.0.0-dev", ">=17.0.0-dev,<18")
@@ -73,6 +73,14 @@ class TestDodockVersionOffset(unittest.TestCase):
     def test_payments_gets_no_offset(self):
         with self.assertRaises(Exception) as ctx:
             self.check("payments", "6.0.0-dev", ">=17.0.0-dev,<18")
+        self.assertEqual(ctx.exception.args[0], "Incompatible app version found")
+
+    def test_lms_accepts_the_dokos_payments_version(self):
+        self.check("payments", "3.14.5", ">=0.0.1,<1.0.0", app="lms")
+
+    def test_other_apps_keep_their_payments_range(self):
+        with self.assertRaises(Exception) as ctx:
+            self.check("payments", "3.14.5", ">=0.0.1,<1.0.0")
         self.assertEqual(ctx.exception.args[0], "Incompatible app version found")
 
 
