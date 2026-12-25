@@ -238,11 +238,11 @@ class ContextManager(Base, JobMixin):
 
         commands = [
             "git init",
-            f"git remote add origin {app_info['url']}",
+            f"git remote add origin {shlex.quote(app_info['url'])}",
             "git config credential.helper ''",
-            f"git fetch --depth 1 origin {commit_hash}",
-            f"git checkout -B {app_info['branch']}",
-            f"git checkout {commit_hash}",
+            f"git fetch --depth 1 origin {shlex.quote(commit_hash)}",
+            f"git checkout -B {shlex.quote(app_info['branch'])}",
+            f"git checkout {shlex.quote(commit_hash)}",
         ]
 
         output = f"git clone {app_info['app']}\n"
@@ -912,10 +912,12 @@ class PatchImageBuilder(Base, JobMixin):
 
     def _pull_app(self, patch_build_app_info: PatchBuildAppInfo):
         app = patch_build_app_info["app"]
-        url = patch_build_app_info["url"]
-        new_hash = patch_build_app_info["hash"]
-        app_path = f"/home/frappe/frappe-bench/apps/{app}"
-        old_hash = self._docker_exec(f"git -C {app_path} rev-parse HEAD", publish=False).strip()
+        url = shlex.quote(patch_build_app_info["url"])
+        new_hash = shlex.quote(patch_build_app_info["hash"])
+        app_path = shlex.quote(f"/home/frappe/frappe-bench/apps/{app}")
+        old_hash = shlex.quote(
+            self._docker_exec(f"git -C {app_path} rev-parse HEAD", publish=False).strip()
+        )
         self._docker_exec(f"git -C {app_path} fetch --depth 1 {url} {new_hash}")
         self._docker_exec(f"git -C {app_path} reset --hard HEAD")
         self._docker_exec(f"git -C {app_path} clean -fd")
@@ -945,10 +947,10 @@ class PatchImageBuilder(Base, JobMixin):
 
     def _reinstall_app_deps(self, app):
         pip = "/home/frappe/frappe-bench/env/bin/python -m pip"
-        self._docker_exec(f"{pip} install -e /home/frappe/frappe-bench/apps/{app}")
+        self._docker_exec(f"{pip} install -e {shlex.quote(f'/home/frappe/frappe-bench/apps/{app}')}")
 
     def _bench_build_app(self, app):
-        self._docker_exec(f"cd /home/frappe/frappe-bench && bench build --app {app} --hard-link")
+        self._docker_exec(f"cd /home/frappe/frappe-bench && bench build --app {shlex.quote(app)} --hard-link")
 
     def _docker_exec(self, command: str, publish: bool = True) -> str:
         """Execute a command inside the running container and return the output"""

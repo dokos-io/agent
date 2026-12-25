@@ -368,7 +368,7 @@ class TestSite(unittest.TestCase):
         bench = self._get_test_bench()
         old_name = "old-site-name"
         self._create_test_site(old_name)
-        with patch.object(Site, "config"):
+        with patch.object(Site, "config", {"db_name": "_a1", "db_password": "fake-db-password"}):
             site = Site(old_name, bench)
         new_name = "new-site-name"
 
@@ -405,7 +405,7 @@ class TestSite(unittest.TestCase):
     def test_streamed_backup_names_carry_site_slug_and_stay_out_of_frappe_recent_backup_glob(self):
         site_name = "streamed.site.test"
         self._create_test_site(site_name)
-        with patch.object(Site, "config"):
+        with patch.object(Site, "config", {"db_name": "_a1", "db_password": "fake-db-password"}):
             site = Site(site_name, self._get_test_bench())
 
         db_file = site.streamed_backup_prefix("20260929_101500") + "-database.sql.gz"
@@ -437,7 +437,6 @@ class TestSite(unittest.TestCase):
         self.assertNotIn(" -p", command)
         self.assertEqual(option_files, ['[client]\npassword="fake-db-password"\n'])
 
-    @unittest.skip("fails with 'Server' has no attr 'job'")
     def test_valid_sites_property_of_bench_throws_if_site_config_is_corrupt(
         self,
     ):
@@ -454,8 +453,11 @@ class TestSite(unittest.TestCase):
 }
 """,  # missing comma above
         )
-        with self.assertRaises(AgentException):
+        with patch.object(Bench, "update_redis"), self.assertRaises(AgentException) as error:
             bench._sites(validate_configs=True)
+        self.assertEqual(error.exception.site, site_name)
+        self.assertEqual(error.exception.data["status"], "Failure")
+        self.assertIn(f"Error parsing JSON in {site_name}", error.exception.data["output"])
 
     def test_valid_sites_property_of_bench_doesnt_throw_for_assets_apps_txt(
         self,
