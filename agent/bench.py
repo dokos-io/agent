@@ -29,7 +29,7 @@ from agent.base import AgentException, Base
 from agent.exceptions import InvalidSiteConfigException, SiteNotExistsException
 from agent.job import JOB_ID_VARIABLE, job, record_job_container, step
 from agent.mariadb_client import password_env
-from agent.site import Site
+from agent.site import Site, validate_value
 from agent.utils import db_client_cli, download_file, end_execution, get_execution_result, get_size
 
 if TYPE_CHECKING:
@@ -45,6 +45,9 @@ if TYPE_CHECKING:
         setup_requirements_python: bool
         rebuild_frontend: bool
         migrate_sites: bool
+
+
+PATCH_PATH_PART = re.compile(r"[A-Za-z0-9_][A-Za-z0-9._-]*")
 
 
 class Bench(Base):
@@ -191,7 +194,7 @@ class Bench(Base):
         as_root = "-u root" if as_root else ""
         workdir = "/home/frappe/frappe-bench"
         if subdir:
-            workdir = os.path.join(workdir, subdir)
+            workdir = quote(os.path.join(workdir, subdir))
 
         if self.bench_config.get("single_container"):
             job_env = ""
@@ -261,7 +264,7 @@ class Bench(Base):
                 f"--mariadb-root-username {temp_user} "
                 f"--mariadb-root-password {temp_password} "
                 f"--admin-password {quote(admin_password)} "
-                f"--db-name {site_database} {name}"
+                f"--db-name {site_database} {quote(name)}"
             )
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)
@@ -350,7 +353,8 @@ class Bench(Base):
 
     def execute_as_mariadb_root(self, query, mariadb_root_password):
         # The query can hold a password, so it goes through stdin; neither is in argv or job data
-        command = f"{db_client_cli()} -h {self.host} -P {self.db_port} -uroot"  # @dokos: pick mariadb or mysql client
+        # @dokos: pick mariadb or mysql client
+        command = f"{db_client_cli()} -h {quote(self.host)} -P {quote(str(self.db_port))} -uroot"
         with password_env(mariadb_root_password) as env:
             return self.execute(command, input=query, env=env)
 
@@ -508,7 +512,7 @@ class Bench(Base):
             return self.docker_execute(
                 f"bench drop-site --no-backup {force_flag} "
                 f"--root-login {temp_user} --root-password {temp_password} "
-                f"--archived-sites-path archived {name}"
+                f"--archived-sites-path archived {quote(name)}"
             )
         finally:
             self.drop_mariadb_user(name, mariadb_root_password, site_database)
@@ -664,9 +668,9 @@ class Bench(Base):
             return self.docker_execute("bench build")
 
         if len(apps) == 1 and not is_inplace:
-            return self.docker_execute(f"bench build --app {apps[0]}")
+            return self.docker_execute(f"bench build --app {quote(apps[0])}")
 
-        return self.docker_execute(f"bench build --apps {','.join(apps)}")
+        return self.docker_execute(f"bench build --apps {quote(','.join(apps))}")
 
     @property
     def apps(self):
@@ -834,9 +838,8 @@ class Bench(Base):
         if setup:
             self.docker_execute("supervisorctl start code-server:")
 
-        self.docker_execute(
-            f"sed -i 's/^password:.*/password: {password}/' /home/frappe/.config/code-server/config.yaml"
-        )
+        expression = f"s/^password:.*/password: {password}/"
+        self.docker_execute(f"sed -i {quote(expression)} /home/frappe/.config/code-server/config.yaml")
         self.docker_execute("supervisorctl restart code-server:")
 
     @step("Stop Code Server")
@@ -1016,12 +1019,15 @@ class Bench(Base):
                 sites[directory] = Site(directory, self)
             except json.decoder.JSONDecodeError as jde:
                 output = self.readable_jde_err(f"Error parsing JSON in {directory}", jde)
-                try:
-                    self.execute(
-                        f"echo '{output}';exit {int(validate_configs)}",
-                    )  # exit 1 to make sure the job fails and shows output
-                except AgentException as e:
-                    raise InvalidSiteConfigException(e.data, directory) from e
+                self.data = end_execution(
+                    get_execution_result("Parse site_config.json", self.directory),
+                    output,
+                    "Failure" if validate_configs else "Success",
+                )
+                self.skip_output_log = False
+                self.log()
+                if validate_configs:
+                    raise InvalidSiteConfigException(self.data, directory) from jde
             except Exception:
                 pass
         return sites
@@ -1102,8 +1108,14 @@ class Bench(Base):
         mounted in the container at a different path from that of
         the bench outside it.
         """
+        validate_value("app name", app, PATCH_PATH_PART)
+        validate_value("patch filename", filename, PATCH_PATH_PART)
+
         relative = ["sites", "patches", app]
         patch_dir = Path(os.path.join(self.directory, *relative))
+        # The owner of the bench can replace these folders with links to other places of the host
+        if patch_dir.resolve() != Path(self.directory).resolve().joinpath(*relative):
+            raise ValueError("The patch folder is outside the bench")
         patch_dir.mkdir(parents=True, exist_ok=True)
 
         bench_container_dir = "/home/frappe/frappe-bench"
@@ -1113,7 +1125,8 @@ class Bench(Base):
         if patch_path.is_file():
             return patch_container_dir
 
-        with patch_path.open("w") as f:
+        # "x" does not follow a link that has this name
+        with patch_path.open("x") as f:
             f.write(patch)
 
         return patch_container_dir
@@ -1123,7 +1136,7 @@ class Bench(Base):
         command = "git apply "
         if revert:
             command += "--reverse "
-        command += patch_container_path
+        command += quote(patch_container_path)
 
         app_path = os.path.join("apps", app)
         self.docker_execute(command, subdir=app_path)
@@ -1136,8 +1149,8 @@ class Bench(Base):
     def run_supervisorctl_command(self, command: str, programs: list[str]):
         target = "all"
         if len(programs) > 0:
-            target = " ".join(programs)
-        self.docker_execute(f"supervisorctl {command} {target}")
+            target = " ".join(quote(program) for program in programs)
+        self.docker_execute(f"supervisorctl {quote(command)} {target}")
 
     @job("Update Bench In Place")
     def update_inplace(
@@ -1201,8 +1214,9 @@ class Bench(Base):
         self.set_git_remote(app["app"], app["url"], remote)
 
         app_path: str = os.path.join("apps", app["app"])
-        new_hash: str = app["hash"]
-        old_hash: str = exec("git rev-parse HEAD")["output"]
+        new_hash: str = quote(app["hash"])
+        # The owner of the bench can change what git answers in the container
+        old_hash: str = quote(exec("git rev-parse HEAD")["output"])
 
         if old_hash == new_hash:
             # Remove remote, url might be private
@@ -1245,7 +1259,7 @@ class Bench(Base):
             )
 
         self.docker_execute(
-            f"git remote add {remote} {url}",
+            f"git remote add {remote} {quote(url)}",
             subdir=app_path,
         )
 
@@ -1307,7 +1321,7 @@ class Bench(Base):
     @step("Commit Container Changes")
     def commit_container_changes(self, image: str):
         container_id = self.execute(f'docker ps -aqf "name={self.name}"')["output"]
-        res = self.execute(f"docker commit {container_id} {image}")
+        res = self.execute(f"docker commit {container_id} {quote(image)}")
         self._update_config(bench_config={"docker_image": image})
         return res
 
@@ -1499,7 +1513,9 @@ def _get_domains(sites: list[Site]):
     domains: dict[str, str] = {}
     for site in sites:
         for domain in site.config.get("domains", []):
-            domains[domain] = site.name
+            # @dokos: the owner of the bench writes this value, and it goes in the nginx config
+            if isinstance(domain, str) and domain and not _UNSAFE_NGINX_VALUE_PATTERN.search(domain):
+                domains[domain] = site.name
     return domains
 
 

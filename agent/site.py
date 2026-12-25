@@ -28,6 +28,20 @@ from agent.utils import b2mb, compute_file_hash, db_client_cli, db_dump_cli, get
 if TYPE_CHECKING:
     from agent.bench import Bench
 
+# @dokos: the owner of a bench can write in its sites folder, so the folder names and the
+# database values of site_config.json are untrusted. They go in shell commands and in
+# queries that run as the MariaDB root user.
+SITE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+DATABASE_NAME = re.compile(r"[A-Za-z0-9_]+")
+DATABASE_HOST = re.compile(r"[A-Za-z0-9:][A-Za-z0-9._:-]*")
+DATABASE_PORT = re.compile(r"[0-9]{1,5}")
+
+
+def validate_value(label: str, value, pattern: re.Pattern):
+    if not pattern.fullmatch(str(value)):
+        raise ValueError(f"Invalid {label}")
+
+
 LIB_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib")
 
 
@@ -35,6 +49,7 @@ class Site(Base):
     def __init__(self, name: str, bench: Bench):
         super().__init__()
 
+        validate_value("site name", name, SITE_NAME)
         self.name = name
         self.bench = bench
         self.directory = os.path.join(self.bench.sites_directory, name)
@@ -61,6 +76,13 @@ class Site(Base):
         self.password = self.config["db_password"]
         self.host = self.config.get("db_host", self.bench.host)
         self.db_port = self.config.get("db_port", self.bench.db_port)
+        self.validate_database_values()
+
+    def validate_database_values(self):
+        validate_value("db_name", self.database, DATABASE_NAME)
+        validate_value("db_user", self.user, DATABASE_NAME)
+        validate_value("db_host", self.host, DATABASE_HOST)
+        validate_value("db_port", self.db_port, DATABASE_PORT)
 
     def bench_execute(self, command, input=None):
         return self.bench.docker_execute(f"bench --site {self.name} {command}", input=input)
@@ -514,8 +536,8 @@ class Site(Base):
     def reset_site_usage(self):
         pattern = f"{self.database}|rate-limit-counter-[0-9]*"
         password = urlparse(self.bench.config.get("redis_cache")).password
-        password_arg = f"-a '{password}'" if password else ""
-        keys_command = f"redis-cli --raw -p 13000 {password_arg} KEYS '{pattern}'"
+        password_arg = f"-a {quote(password)}" if password else ""
+        keys_command = f"redis-cli --raw -p 13000 {password_arg} KEYS {quote(pattern)}"
         keys = self.bench.docker_execute(keys_command)
         data = {"keys": keys, "get": [], "delete": []}
         for key in keys["output"].splitlines():
@@ -723,8 +745,8 @@ class Site(Base):
                 "set -o pipefail && "
                 f"{dump_command} --single-transaction --quick --lock-tables=false "
                 f"-h {self.host} -P {self.db_port} -u {self.user} "
-                f"{self.database} '{table}' "
-                f" | gzip > '{backup_file}'",
+                f"{self.database} {quote(table)} "
+                f" | gzip > {quote(backup_file)}",
                 executable="/bin/bash",
             )
             data["tables"][table] = output
@@ -808,7 +830,7 @@ class Site(Base):
             if os.path.exists(backup_file):
                 output = self.execute_db_client(
                     "set -o pipefail && "
-                    f"gunzip -c '{backup_file}' | "
+                    f"gunzip -c {quote(backup_file)} | "
                     f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} "
                     f"{self.database}",
                     executable="/bin/bash",
@@ -823,9 +845,10 @@ class Site(Base):
         new_tables = set(self.tables) - set(self.previous_tables)
         data = {"dropped": {}}
         for table in new_tables:
+            query = f"DROP TABLE `{table.replace('`', '``')}`"
             output = self.execute_db_client(
                 f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} "
-                f"{self.database} -e 'DROP TABLE `{table}`'"
+                f"{self.database} -e {quote(query)}"
             )
             data["dropped"][table] = output
         return data
