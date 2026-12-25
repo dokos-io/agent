@@ -8,7 +8,7 @@ from base64 import b64decode
 from functools import wraps
 from typing import TYPE_CHECKING
 
-from flask import Flask, Response, jsonify, request
+from flask import Flask, Request, Response, jsonify, request
 from passlib.hash import pbkdf2_sha256 as pbkdf2
 from playhouse.shortcuts import model_to_dict
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -57,7 +57,16 @@ if TYPE_CHECKING:
         returncode: int | None
 
 
+class AgentRequest(Request):
+    def on_json_loading_failed(self, e):
+        # Press sends no body when a call has no arguments. Flask 2.1 and later answer 415 in that case.
+        if e is None:
+            return None
+        return super().on_json_loading_failed(e)
+
+
 application = Flask(__name__)
+application.request_class = AgentRequest
 
 
 def validate_bench(fn):
