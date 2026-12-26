@@ -3,9 +3,11 @@ from __future__ import annotations
 import importlib
 import os
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -82,6 +84,94 @@ class TestDodockVersionOffset(unittest.TestCase):
         with self.assertRaises(Exception) as ctx:
             self.check("payments", "3.14.5", ">=0.0.1,<1.0.0")
         self.assertEqual(ctx.exception.args[0], "Incompatible app version found")
+
+
+class TestCloneCache(unittest.TestCase):
+    """Builds that run at the same time share the clones of the apps."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory, ignore_errors=True)
+        self.clone_dir = os.path.join(self.directory, "clones")
+
+        repo = os.path.join(self.directory, "repo")
+        os.makedirs(repo)
+        with open(os.path.join(repo, "pyproject.toml"), "w") as f:
+            f.write("[project]\n")
+        self.git(repo, "init", "-q")
+        self.git(repo, "add", ".")
+        self.git(repo, "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "init")
+
+        commit_hash = self.git(repo, "rev-parse", "HEAD")
+        self.app = {"app": "frappe", "url": repo, "source": "src", "hash": commit_hash, "branch": "v5"}
+        self.clone_path = os.path.join(self.clone_dir, "src", commit_hash[:10])
+
+    def git(self, cwd, *args):
+        return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+    def get_manager(self):
+        from agent.builder import ContextManager
+
+        return ContextManager.__new__(ContextManager)
+
+    def assert_complete_clone(self):
+        self.assertTrue(os.path.exists(os.path.join(self.clone_path, "pyproject.toml")))
+        self.assertFalse(os.path.exists(f"{self.clone_path}.partial"))
+
+    def test_second_build_waits_for_the_clone_of_the_first(self):
+        first, second = self.get_manager(), self.get_manager()
+        fetching, resume = threading.Event(), threading.Event()
+        self.addCleanup(resume.set)
+        run_git_command = first._run_git_command
+        results = {}
+
+        def slow_git_command(command, cwd):
+            if command.startswith("git fetch"):
+                fetching.set()
+                resume.wait(5)
+            return run_git_command(command, cwd)
+
+        def clone(name, manager):
+            output = manager._clone_repository(self.app, self.clone_dir)
+            has_files = os.path.exists(os.path.join(self.clone_path, "pyproject.toml"))
+            results[name] = (output, has_files)
+
+        first._run_git_command = slow_git_command
+        threads = [
+            threading.Thread(target=clone, args=("first", first), daemon=True),
+            threading.Thread(target=clone, args=("second", second), daemon=True),
+        ]
+        threads[0].start()
+        self.assertTrue(fetching.wait(5))
+        threads[1].start()
+        threads[1].join(0.5)
+        self.assertNotIn("second", results, "The second build used a clone that was not complete")
+
+        resume.set()
+        for thread in threads:
+            thread.join(5)
+
+        self.assertNotIn("CACHED", results["first"][0])
+        self.assertEqual(results["second"], ("git clone frappe CACHED\n", True))
+        self.assert_complete_clone()
+
+    def test_failed_clone_is_not_cached(self):
+        from agent.builder import CloneError
+
+        with self.assertRaises(CloneError):
+            self.get_manager()._clone_repository({**self.app, "url": "/does/not/exist"}, self.clone_dir)
+        self.assertFalse(os.path.exists(self.clone_path))
+
+        self.get_manager()._clone_repository(self.app, self.clone_dir)
+        self.assert_complete_clone()
+
+    def test_partial_clone_of_a_killed_job_is_replaced(self):
+        os.makedirs(os.path.join(f"{self.clone_path}.partial", ".git"))
+
+        output = self.get_manager()._clone_repository(self.app, self.clone_dir)
+
+        self.assertNotIn("CACHED", output)
+        self.assert_complete_clone()
 
 
 class TestBuildContext(unittest.TestCase):
