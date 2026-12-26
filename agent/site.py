@@ -9,6 +9,7 @@ import subprocess
 import tarfile
 import threading
 import time
+from collections import Counter
 from datetime import datetime
 from shlex import quote
 from typing import TYPE_CHECKING
@@ -25,6 +26,7 @@ from agent.backup_encryption import (
 )
 from agent.base import AgentException, Base
 from agent.database import Database
+from agent.encryption_key import EncryptionKeyRotation
 from agent.job import job, step
 from agent.log_pruner import LogPruner
 from agent.mariadb_client import password_env
@@ -34,6 +36,10 @@ from agent.utils import b2mb, compute_file_hash, db_client_cli, db_dump_cli, get
 
 if TYPE_CHECKING:
     from agent.bench import Bench
+
+READS_KEY = "allow_reads_during_maintenance"
+# Frappe v16 web processes can use a cached site config for this long
+SITE_CONFIG_CACHE_SECONDS = 60
 
 # @dokos: the owner of a bench can write in its sites folder, so the folder names and the
 # database values of site_config.json are untrusted. They go in shell commands and in
@@ -65,10 +71,7 @@ class Site(Base):
         self.config_file = os.path.join(self.directory, "site_config.json")
         self.touched_tables_file = os.path.join(self.directory, "touched_tables.json")
         self.previous_tables_file = os.path.join(self.directory, "previous_tables.json")
-        self.analytics_file = os.path.join(
-            self.directory,
-            "analytics.json",
-        )
+        self.previous_reads_file = os.path.join(self.directory, "previous_reads.json")
 
         if not os.path.isdir(self.directory):
             raise OSError(f"Path {self.directory} is not a directory")
@@ -496,17 +499,44 @@ class Site(Base):
     @step("Restore Site Tables")
     def restore_site_tables(self):
         data = {"tables": {}}
-        for backup_file in os.listdir(self.backup_directory):
-            backup_file_path = os.path.join(self.backup_directory, backup_file)
-            output = self.execute_db_client(
-                "set -o pipefail && "
-                f"gunzip -c '{backup_file_path}' | "
-                f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} "
-                f"{self.database}",
-                executable="/bin/bash",
-            )
-            data["tables"][backup_file] = output
+        with self.reads_blocked():
+            for backup_file in os.listdir(self.backup_directory):
+                backup_file_path = os.path.join(self.backup_directory, backup_file)
+                data["tables"][backup_file] = self._load_table_dump(backup_file_path)
         return data
+
+    @contextlib.contextmanager
+    def reads_blocked(self):
+        """Refuse all requests in maintenance mode while tables are restored.
+
+        Frappe v16 serves reads in maintenance mode by default. A slow read locks its
+        tables, and each DROP TABLE of the restore then waits for it.
+        """
+        config = self.get_config(for_update=True)
+        # A killed job never puts the setting back, so its file still has the real one
+        if not os.path.exists(self.previous_reads_file):
+            with open(self.previous_reads_file, "w") as f:
+                json.dump({READS_KEY: config[READS_KEY]} if READS_KEY in config else {}, f)
+        self.set_config({**config, READS_KEY: 0})
+        try:
+            yield
+        finally:
+            with open(self.previous_reads_file) as f:
+                previous = json.load(f)
+            config = self.get_config(for_update=True)
+            config.pop(READS_KEY, None)
+            self.set_config({**config, **previous})
+            os.remove(self.previous_reads_file)
+
+    def _load_table_dump(self, backup_file):
+        # Put back the rows the table had, even ones its JSON CHECK rejects
+        return self.execute_db_client(
+            "set -o pipefail && "
+            f"gunzip -c {quote(backup_file)} | "
+            f"{db_client_cli()} --init-command='SET SESSION check_constraint_checks=0' "
+            f"-h {self.host} -P {self.db_port} -u {self.user} {self.database}",
+            executable="/bin/bash",
+        )
 
     @step("Update ERPNext Configuration")
     def update_erpnext_config(self, value):
@@ -751,9 +781,33 @@ class Site(Base):
             raise Exception(
                 f"Site not ready for migration after {WAIT_TIMEOUT}s."
                 f" Site might have lot of jobs in queue. Try again later."
+                f"{self.describe_queued_jobs()}"
             )
 
         return data
+
+    def describe_queued_jobs(self) -> str:
+        """Name the jobs that block the update, so the user knows which ones to look at"""
+        try:
+            jobs = self.get_queued_jobs()
+        except Exception:
+            # The step fails either way, a broken listing must not hide that error
+            return ""
+        if not jobs:
+            return ""
+        return f" Queued jobs: {json.dumps(jobs)}"
+
+    def get_queued_jobs(self, limit: int = 20) -> dict[str, int]:
+        """Queued and running background jobs of the site, as job name to count, largest count first"""
+        kwargs = quote(json.dumps({"site": self.name, "key": "job_name"}))
+        command = f"execute frappe.utils.background_jobs.get_jobs --kwargs {kwargs}"
+        output = self.bench_execute(command)["output"]
+        # `bench execute` prints nothing for an empty result, and warnings can come before the JSON
+        lines = (output or "").strip().splitlines()
+        if not lines:
+            return {}
+        names = json.loads(lines[-1]).get(self.name) or []
+        return dict(Counter(str(name) for name in names).most_common(limit))
 
     @step("Clear Backup Directory")
     def clear_backup_directory(self):
@@ -856,19 +910,13 @@ class Site(Base):
 
     def _restore_touched_tables(self):
         data = {"restored": {}}
-        for table in self.tables_to_restore:
-            backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
-            if os.path.exists(backup_file):
-                output = self.execute_db_client(
-                    "set -o pipefail && "
-                    f"gunzip -c {quote(backup_file)} | "
-                    f"{db_client_cli()} -h {self.host} -P {self.db_port} -u {self.user} "
-                    f"{self.database}",
-                    executable="/bin/bash",
-                )
-                data["restored"][table] = output
+        with self.reads_blocked():
+            for table in self.tables_to_restore:
+                backup_file = os.path.join(self.backup_directory, f"{table}.sql.gz")
+                if os.path.exists(backup_file):
+                    data["restored"][table] = self._load_table_dump(backup_file)
 
-        dropped_tables = self.drop_new_tables()
+            dropped_tables = self.drop_new_tables()
         data.update(dropped_tables)
         return data
 
@@ -940,12 +988,6 @@ class Site(Base):
             "timezone": self.get_timezone(),
             "usage": self.get_usage(database_only=database_only),
         }
-
-    def fetch_site_analytics(self):
-        if not os.path.exists(self.analytics_file):
-            return {}
-        with open(self.analytics_file) as af:
-            return json.load(af)
 
     def sid(self, user="Administrator"):
         code = f"""from frappe.auth import CookieManager, LoginManager
@@ -1581,6 +1623,35 @@ print(">>>" + frappe.session.sid + "<<<")
     def prune_logs(self, doctypes: list[str], older_than_days: int):
         return LogPruner(self.db_instance()).prune(doctypes, older_than_days)
 
+    @job("Rotate Encryption Key")
+    def rotate_encryption_key_job(self):
+        rotation = EncryptionKeyRotation(self)
+        rotation.validate()
+        in_maintenance_mode = bool(self.config.get("maintenance_mode"))
+        if not in_maintenance_mode:
+            self.enable_maintenance_mode()
+        try:
+            self.wait_for_config_cache()
+            self.wait_till_ready()
+            result = self.rotate_encryption_key(rotation)
+            # Two-factor secrets are cached with the old key
+            self.clear_cache()
+        finally:
+            # With the wrong key in its config, a live site would save passwords that are lost later
+            if not in_maintenance_mode and rotation.config_matches_database:
+                self.disable_maintenance_mode()
+        return result
+
+    @step("Wait for Config Cache")
+    def wait_for_config_cache(self):
+        """Wait until every process of the site has seen maintenance mode"""
+        age = time.time() - os.path.getmtime(self.config_file)
+        time.sleep(min(max(SITE_CONFIG_CACHE_SECONDS - age, 0), SITE_CONFIG_CACHE_SECONDS))
+
+    @step("Rotate Encryption Key")
+    def rotate_encryption_key(self, rotation: EncryptionKeyRotation):
+        return rotation.run()
+
     @staticmethod
     def pick_stream_chunk_size(file_size_bytes, total_ram_bytes):
         """Pick an S3 multipart chunk size for an object streamed via `rclone rcat`.
@@ -1664,10 +1735,6 @@ print(">>>" + frappe.session.sid + "<<<")
             "private": b2mb(get_size(private_directory, ignore_dirs=["backups"])),
             "backups": b2mb(get_size(backup_directory)),
         }
-
-    def get_analytics(self):
-        analytics = self.bench_execute("execute frappe.utils.get_site_info")["output"]
-        return json.loads(analytics)
 
     def get_database_size(self):
         config = {}
