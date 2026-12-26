@@ -433,12 +433,6 @@ def fetch_sites_info(bench):
     return Server().benches[bench].fetch_sites_info(since=since)
 
 
-@application.route("/benches/<string:bench>/analytics", methods=["GET"])
-@validate_bench
-def fetch_sites_analytics(bench):
-    return Server().benches[bench].fetch_sites_analytics()
-
-
 @application.route("/benches/<string:bench>/sites")
 @validate_bench
 def get_sites(bench):
@@ -718,6 +712,13 @@ def prune_logs(bench, site):
     return {"job": job}
 
 
+@application.route("/benches/<string:bench>/sites/<string:site>/encryption-key/rotate", methods=["POST"])
+@validate_bench_and_site
+def rotate_encryption_key(bench, site):
+    job = Server().benches[bench].sites[site].rotate_encryption_key_job()
+    return {"job": job}
+
+
 @application.route("/benches/<string:bench>/sites/<string:site>/apps", methods=["POST"])
 @validate_bench_and_site
 def install_app_site(bench, site):
@@ -762,12 +763,6 @@ def fetch_site_status(bench, site):
 def fetch_site_info(bench, site):
     database_only = request.args.get("database_only") in ("1", "true", "True")
     return {"data": Server().benches[bench].sites[site].fetch_site_info(database_only=database_only)}
-
-
-@application.route("/benches/<string:bench>/sites/<string:site>/analytics", methods=["GET"])
-@validate_bench_and_site
-def fetch_site_analytics(bench, site):
-    return {"data": Server().benches[bench].sites[site].fetch_site_analytics()}
 
 
 @application.route("/benches/<string:bench>/sites/<string:site>/backup", methods=["POST"])

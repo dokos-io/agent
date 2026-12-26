@@ -15,6 +15,7 @@ from subprocess import Popen
 from typing import TYPE_CHECKING, Dict, List, TypedDict
 
 import docker
+import filelock
 import jinja2
 import requests
 import semantic_version as sv
@@ -230,28 +231,40 @@ class ContextManager(Base, JobMixin):
         source = app_info["source"]
         commit_hash = app_info["hash"]
         clone_path = os.path.join(clone_dir, source, commit_hash[:10])
+        os.makedirs(os.path.dirname(clone_path), exist_ok=True)
 
-        if os.path.exists(clone_path):
-            return f"git clone {app_info['app']} CACHED\n"
+        # @dokos: builds that run at the same time share this directory. The lock makes the others wait for
+        # the clone, and the rename makes sure that clone_path only ever holds a complete one.
+        with filelock.FileLock(f"{clone_path}.lock"):
+            if os.path.exists(clone_path):
+                return f"git clone {app_info['app']} CACHED\n"
 
-        os.makedirs(clone_path, exist_ok=True)
+            partial_path = f"{clone_path}.partial"
+            cleanup_parital_clones(partial_path)  # Left by a job that was killed
+            output = self._clone_into(app_info, partial_path)
+            os.rename(partial_path, clone_path)
+
+        return output
+
+    def _clone_into(self, app_info: AppInfo, path: str) -> str:
+        os.makedirs(path)
 
         commands = [
             "git init",
             f"git remote add origin {shlex.quote(app_info['url'])}",
             "git config credential.helper ''",
-            f"git fetch --depth 1 origin {shlex.quote(commit_hash)}",
+            f"git fetch --depth 1 origin {shlex.quote(app_info['hash'])}",
             f"git checkout -B {shlex.quote(app_info['branch'])}",
-            f"git checkout {shlex.quote(commit_hash)}",
+            f"git checkout {shlex.quote(app_info['hash'])}",
         ]
 
         output = f"git clone {app_info['app']}\n"
         try:
             for command in commands:
-                result = self._run_git_command(command, cwd=clone_path)
+                result = self._run_git_command(command, cwd=path)
                 output += result + "\n"
         except CloneError as e:
-            cleanup_parital_clones(clone_path)
+            cleanup_parital_clones(path)
             error_output = e.data.get("output", "") if isinstance(e.data, dict) else str(e.data)
             raise CloneError(
                 {"traceback": f"Failed to clone repository for {app_info['app']} - {error_output}"}
@@ -464,11 +477,11 @@ class ValidationManager(Base, JobMixin):
             if (pypr := pm["pyproject"]) is None:
                 continue
 
-            frappe_deps = pypr.get("tool", {}).get("bench", {}).get("frappe-dependencies")
-            if not frappe_deps:
-                continue
-
-            self._check_frappe_dependencies(app, frappe_deps)
+            # An optional app is held to its range only when the bench has it.
+            bench_table = pypr.get("tool", {}).get("bench", {})
+            for table in ("frappe-dependencies", "optional-frappe-dependencies"):
+                if frappe_deps := bench_table.get(table):
+                    self._check_frappe_dependencies(app, frappe_deps)
 
     def _check_frappe_dependencies(self, app: str, frappe_deps: dict[str, str]):
         for dep_app, expected in frappe_deps.items():
@@ -915,9 +928,7 @@ class PatchImageBuilder(Base, JobMixin):
         url = shlex.quote(patch_build_app_info["url"])
         new_hash = shlex.quote(patch_build_app_info["hash"])
         app_path = shlex.quote(f"/home/frappe/frappe-bench/apps/{app}")
-        old_hash = shlex.quote(
-            self._docker_exec(f"git -C {app_path} rev-parse HEAD", publish=False).strip()
-        )
+        old_hash = shlex.quote(self._docker_exec(f"git -C {app_path} rev-parse HEAD", publish=False).strip())
         self._docker_exec(f"git -C {app_path} fetch --depth 1 {url} {new_hash}")
         self._docker_exec(f"git -C {app_path} reset --hard HEAD")
         self._docker_exec(f"git -C {app_path} clean -fd")

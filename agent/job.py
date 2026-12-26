@@ -25,6 +25,7 @@ from redis import Redis
 from rq import Queue, get_current_job
 from rq.command import send_stop_job_command
 from rq.job import Job as RQJob
+from rq.timeouts import JobTimeoutException
 
 from agent.callbacks import callback
 from agent.redact import redact_call_arguments
@@ -33,13 +34,19 @@ if TYPE_CHECKING:
     from agent.base import Base
 
 
-if os.environ.get("SENTRY_DSN"):
+def setup_sentry():
+    """Report errors without local variables, which can hold passwords and keys"""
     try:
         import sentry_sdk
-
-        sentry_sdk.init(dsn=os.environ["SENTRY_DSN"])
     except ImportError:
-        pass
+        return
+    # `rq worker --sentry-dsn` has its own client, made before the worker imports this module
+    dsn = os.environ.get("SENTRY_DSN") or sentry_sdk.get_client().dsn
+    if dsn:
+        sentry_sdk.init(dsn=dsn, include_local_variables=False)
+
+
+setup_sentry()
 
 logger = logging.getLogger(__name__)
 
@@ -190,10 +197,11 @@ def record_job_container(job_id, container: str):
 def kill_container_processes(job_id):
     """Kill what the job still runs inside bench containers.
 
-    Stopping a job kills the work horse and its `docker exec` clients, but Docker
-    does not kill an exec'd process when its client dies. So a stopped migrate
-    keeps running in the container. docker_execute puts the job id in the
-    environment of each command, and every child process inherits it.
+    Stopping a job, or its timeout, kills the work horse and its `docker exec`
+    clients, but Docker does not kill an exec'd process when its client dies. So
+    the migrate keeps running in the container, with its database locks.
+    docker_execute puts the job id in the environment of each command, and every
+    child process inherits it.
     """
     # -z -x: match one whole NUL-separated variable, so job 12 does not match job 123
     find = f"grep -lsxz {JOB_ID_VARIABLE}={job_id} /proc/[0-9]*/environ | cut -d/ -f3"
@@ -209,6 +217,14 @@ def kill_container_processes(job_id):
             )
 
 
+def failure_data(exception: Exception) -> dict:
+    data = {"traceback": "".join(traceback.format_exc())}
+    # Base.execute puts the output of the timed out command on the exception
+    if isinstance(exception, JobTimeoutException) and hasattr(exception, "output"):
+        data["output"] = exception.output
+    return data
+
+
 def step(name):
     @wrapt.decorator
     def wrapper(wrapped, instance: Base, args, kwargs):
@@ -221,7 +237,7 @@ def step(name):
             instance.step_record.failure(e.data)
             raise e
         except Exception as e:
-            instance.step_record.failure({"traceback": "".join(traceback.format_exc())})
+            instance.step_record.failure(failure_data(e))
             raise e
         else:
             instance.step_record.success(result)
@@ -306,6 +322,66 @@ def resolve_job_timeout(*candidates) -> int:
     return DEFAULT_TIMEOUT
 
 
+PRUNE_JOBS_KEY = "agent:prune_jobs"
+
+
+def prune_old_jobs():
+    """Delete finished jobs older than `job_retention_days` in config.json, at most once an hour.
+
+    Off unless config.json sets it. A build server writes about 300 MB of build output
+    to jobs.sqlite3 each day, and fills the agent volume in two weeks. SQLite reuses the
+    freed pages, so the file stops growing, but it does not shrink.
+    """
+    try:
+        days = _configured_job_retention_days()
+        # One worker an hour does the work: the key expires after an hour
+        if not days or not connection().set(PRUNE_JOBS_KEY, 1, nx=True, ex=3600):
+            return
+        delete_jobs_before(datetime.datetime.now() - datetime.timedelta(days=days))
+    except Exception:
+        # The job that just ended must not fail because of this
+        logger.exception("Could not prune old jobs")
+
+
+def _configured_job_retention_days() -> int:
+    from agent.server import Server
+
+    days = Server().config.get("job_retention_days")
+    return days if isinstance(days, int) and days > 0 else 0
+
+
+def delete_jobs_before(cutoff: datetime.datetime, batch_size=100):
+    """Oldest first, in small transactions, so that the workers do not wait long to save a job.
+
+    Keeps the newest job: SQLite gives a new row the highest id + 1, and Press must never
+    see a job id again.
+    """
+    newest = JobModel.select(JobModel.id).order_by(JobModel.id.desc()).limit(1).scalar()
+    last_id = 0
+    while True:
+        rows = list(
+            JobModel.select(JobModel.id, JobModel.enqueue, JobModel.status)
+            .where(JobModel.id > last_id, JobModel.id < newest)
+            .order_by(JobModel.id)
+            .limit(batch_size)
+            .tuples()
+        )
+        if not rows:
+            return
+
+        finished = ("Success", "Failure")
+        old = [job_id for job_id, enqueue, status in rows if enqueue < cutoff and status in finished]
+        if old:
+            with JobModel._meta.database.atomic():
+                StepModel.delete().where(StepModel.job.in_(old)).execute()
+                JobModel.delete().where(JobModel.id.in_(old)).execute()
+
+        # Ids grow with time, so the jobs after a new one are new too
+        if rows[-1][1] >= cutoff:
+            return
+        last_id = rows[-1][0]
+
+
 def job(name: str, priority="default", timeout=None, on_success=None, on_failure=None):
     @wrapt.decorator
     def wrapper(wrapped, instance: Base, args, kwargs):
@@ -319,10 +395,12 @@ def job(name: str, priority="default", timeout=None, on_success=None, on_failure
                 instance.job_record.failure(e.data)
                 raise e
             except Exception as e:
-                instance.job_record.failure({"traceback": "".join(traceback.format_exc())})
+                instance.job_record.failure(failure_data(e))
                 raise e
             else:
                 instance.job_record.success(result)
+            finally:
+                prune_old_jobs()
             return result
         agent_job_id = get_agent_job_id()
         agent_job_timeout = _requested_job_timeout()
