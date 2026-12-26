@@ -36,8 +36,13 @@ jobs:
           ruff format --check --diff
 
   unit-tests:
-    name: "Unit Tests"
+    name: "Unit Tests (Python ${{ matrix.python-version }})"
     runs-on: ubuntu-24.04
+    # @dokos: the servers run both versions
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.8", "3.10"]
 
     steps:
       - name: Checkout code
@@ -46,7 +51,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
-          python-version: "3.8"
+          python-version: ${{ matrix.python-version }}
 
       - name: Install agent
         run: |
