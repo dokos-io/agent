@@ -928,9 +928,7 @@ class PatchImageBuilder(Base, JobMixin):
         url = shlex.quote(patch_build_app_info["url"])
         new_hash = shlex.quote(patch_build_app_info["hash"])
         app_path = shlex.quote(f"/home/frappe/frappe-bench/apps/{app}")
-        old_hash = shlex.quote(
-            self._docker_exec(f"git -C {app_path} rev-parse HEAD", publish=False).strip()
-        )
+        old_hash = shlex.quote(self._docker_exec(f"git -C {app_path} rev-parse HEAD", publish=False).strip())
         self._docker_exec(f"git -C {app_path} fetch --depth 1 {url} {new_hash}")
         self._docker_exec(f"git -C {app_path} reset --hard HEAD")
         self._docker_exec(f"git -C {app_path} clean -fd")
