@@ -3,6 +3,7 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import shlex
 import shutil
 import tempfile
 import unittest
@@ -144,3 +145,17 @@ class TestReadsBlockedDuringRestore(unittest.TestCase):
 
         Site.restore_site_tables.__wrapped__(self.site)
         self.assertEqual(self.site.config["allow_reads_during_maintenance"], 1)
+
+
+class TestLoadTableDump(unittest.TestCase):
+    """@dokos: the path of a dump has the name of the site and of the table in it."""
+
+    def test_the_path_of_the_dump_stays_one_word(self):
+        site = Site.__new__(Site)
+        site.host, site.db_port, site.user, site.database = "127.0.0.1", 3306, "user", "db"
+        backup_file = "/backups/tab'; touch /tmp/injected; '.sql.gz"
+
+        with patch.object(Site, "execute_db_client") as execute_db_client:
+            site._load_table_dump(backup_file)
+
+        self.assertIn(backup_file, shlex.split(execute_db_client.call_args.args[0]))
