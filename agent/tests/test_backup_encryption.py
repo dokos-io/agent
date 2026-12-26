@@ -289,7 +289,8 @@ class TestDownloadDecryptsBackups(FakeAgeTestCase):
         return bench
 
     def fake_download(self, url, prefix):
-        name = os.path.basename(url).removesuffix(".age")
+        name = os.path.basename(url)
+        name = name[: -len(".age")] if name.endswith(".age") else name
         source = self.write("remote-" + name)
         downloaded = encrypt_file(source, [OPS_KEY]) if url.endswith(".age") else source
         target = os.path.join(prefix, os.path.basename(downloaded))
