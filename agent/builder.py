@@ -15,6 +15,7 @@ from subprocess import Popen
 from typing import TYPE_CHECKING, Dict, List, TypedDict
 
 import docker
+import filelock
 import jinja2
 import requests
 import semantic_version as sv
@@ -230,28 +231,40 @@ class ContextManager(Base, JobMixin):
         source = app_info["source"]
         commit_hash = app_info["hash"]
         clone_path = os.path.join(clone_dir, source, commit_hash[:10])
+        os.makedirs(os.path.dirname(clone_path), exist_ok=True)
 
-        if os.path.exists(clone_path):
-            return f"git clone {app_info['app']} CACHED\n"
+        # @dokos: builds that run at the same time share this directory. The lock makes the others wait for
+        # the clone, and the rename makes sure that clone_path only ever holds a complete one.
+        with filelock.FileLock(f"{clone_path}.lock"):
+            if os.path.exists(clone_path):
+                return f"git clone {app_info['app']} CACHED\n"
 
-        os.makedirs(clone_path, exist_ok=True)
+            partial_path = f"{clone_path}.partial"
+            cleanup_parital_clones(partial_path)  # Left by a job that was killed
+            output = self._clone_into(app_info, partial_path)
+            os.rename(partial_path, clone_path)
+
+        return output
+
+    def _clone_into(self, app_info: AppInfo, path: str) -> str:
+        os.makedirs(path)
 
         commands = [
             "git init",
             f"git remote add origin {shlex.quote(app_info['url'])}",
             "git config credential.helper ''",
-            f"git fetch --depth 1 origin {shlex.quote(commit_hash)}",
+            f"git fetch --depth 1 origin {shlex.quote(app_info['hash'])}",
             f"git checkout -B {shlex.quote(app_info['branch'])}",
-            f"git checkout {shlex.quote(commit_hash)}",
+            f"git checkout {shlex.quote(app_info['hash'])}",
         ]
 
         output = f"git clone {app_info['app']}\n"
         try:
             for command in commands:
-                result = self._run_git_command(command, cwd=clone_path)
+                result = self._run_git_command(command, cwd=path)
                 output += result + "\n"
         except CloneError as e:
-            cleanup_parital_clones(clone_path)
+            cleanup_parital_clones(path)
             error_output = e.data.get("output", "") if isinstance(e.data, dict) else str(e.data)
             raise CloneError(
                 {"traceback": f"Failed to clone repository for {app_info['app']} - {error_output}"}
