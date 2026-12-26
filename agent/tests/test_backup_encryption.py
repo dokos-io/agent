@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -289,7 +290,7 @@ class TestDownloadDecryptsBackups(FakeAgeTestCase):
         return bench
 
     def fake_download(self, url, prefix):
-        name = os.path.basename(url).removesuffix(".age")
+        name = re.sub(r"\.age$", "", os.path.basename(url))
         source = self.write("remote-" + name)
         downloaded = encrypt_file(source, [OPS_KEY]) if url.endswith(".age") else source
         target = os.path.join(prefix, os.path.basename(downloaded))
