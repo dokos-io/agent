@@ -36,6 +36,7 @@ from agent.site import Site
 from agent.utils import get_supervisor_processes_status, is_registry_healthy
 
 BENCH_CONTAINER_NAME = re.compile(r"bench-\d+-\d+-")
+DEFAULT_PRESS_URL = "https://cloud.dokos.io"
 
 
 def is_ip_network(value: object) -> bool:
@@ -96,7 +97,7 @@ class Server(Base):
 
     @property
     def press_url(self):
-        return self.config.get("press_url", "https://frappecloud.com")
+        return self.config.get("press_url", DEFAULT_PRESS_URL)
 
     @property
     def backup_workers(self) -> int:
