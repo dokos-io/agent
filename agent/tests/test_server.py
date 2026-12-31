@@ -146,3 +146,103 @@ class TestReclaimableSize(unittest.TestCase):
             f.write(b"0" * (1024**3 // 50))
 
         self.assertNotEqual(self.server.get_reclaimable_size()["archived"], "0.0GB")
+
+
+class TestDockerCleanup(unittest.TestCase):
+    """The cleanup must never take from a bench its container, or a name of its image."""
+
+    def setUp(self):
+        self.directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.directory)
+        self.benches_directory = os.path.join(self.directory, "benches")
+        os.makedirs(self.benches_directory)
+        with open(os.path.join(self.directory, "config.json"), "w") as f:
+            json.dump(
+                {
+                    "name": "f1.example.com",
+                    "benches_directory": self.benches_directory,
+                    "nginx_directory": self.directory,
+                },
+                f,
+            )
+        self.server = Server(self.directory)
+        self.commands = []
+        self.failing = set()
+        self.stopped = []
+        self.containers = {"c1": "sha256:used"}
+        self.images = []
+
+    def add_bench(self, name, config):
+        os.makedirs(os.path.join(self.benches_directory, name))
+        with open(os.path.join(self.benches_directory, name, "config.json"), "w") as f:
+            f.write(config)
+
+    def execute(self, command, *args, **kwargs):
+        self.commands.append(command)
+        if command in self.failing:
+            raise AgentException({"output": "conflict"})
+        output = []
+        if command.startswith("docker ps -a "):
+            output = self.stopped
+        elif command.startswith("docker ps -aq"):
+            output = list(self.containers)
+        elif command.startswith("docker inspect"):
+            output = [self.containers[c] for c in command.split("'")[2].split()]
+        elif command.startswith("docker images"):
+            output = self.images
+        return {"output": "\n".join(output)}
+
+    def cleanup(self):
+        with patch.object(Server, "execute", side_effect=self.execute):
+            return Server.remove_unused_docker_artefacts.__wrapped__(self.server)
+
+    def removals(self):
+        return [c for c in self.commands if c.startswith(("docker rm ", "docker rmi "))]
+
+    def test_an_image_in_use_keeps_all_its_names(self):
+        self.images = ["sha256:used registry/bench:abc", "sha256:used registry/bench:keep-abc"]
+        self.cleanup()
+        self.assertEqual(self.removals(), [])
+
+    def test_an_unused_image_loses_all_its_names(self):
+        self.images = [
+            "sha256:old registry/bench:a",
+            "sha256:old registry/bench:keep-a",
+            "sha256:x <none>:<none>",
+        ]
+        self.cleanup()
+        self.assertEqual(
+            self.removals(),
+            ["docker rmi registry/bench:a", "docker rmi registry/bench:keep-a", "docker rmi sha256:x"],
+        )
+
+    def test_an_image_named_by_a_bench_without_container_is_kept(self):
+        self.containers = {}
+        self.add_bench("bench-0001-000001-f1", '{"docker_image": "registry/bench:a"}')
+        self.images = ["sha256:a registry/bench:a", "sha256:a registry/bench:keep-a"]
+        self.cleanup()
+        self.assertEqual(self.removals(), [])
+
+    def test_only_the_stopped_containers_of_benches_are_kept(self):
+        self.add_bench("custom", "{}")
+        self.stopped = ["c1 bench-0001-000001-f1", "c2 custom", "c3 happy_curie"]
+        self.cleanup()
+        self.assertEqual(self.removals(), ["docker rm c3"])
+
+    def test_no_image_is_removed_when_a_bench_config_cannot_be_read(self):
+        self.add_bench("bench-0001-000001-f1", "{")
+        self.images = ["sha256:old registry/bench:a"]
+        with self.assertRaises(ValueError):
+            self.cleanup()
+        self.assertEqual(self.removals(), [])
+
+    def test_an_image_that_cannot_be_removed_does_not_stop_the_cleanup(self):
+        self.images = ["sha256:a registry/bench:a", "sha256:b registry/bench:b"]
+        self.failing = {"docker rmi registry/bench:a"}
+        result = self.cleanup()
+        self.assertIn("docker rmi registry/bench:b", self.removals())
+        self.assertIn("failed: docker rmi registry/bench:a", result["prune"])
+
+    def test_docker_never_prunes_images_by_itself(self):
+        self.cleanup()
+        self.assertFalse([c for c in self.commands if "system prune" in c or "image prune" in c])
