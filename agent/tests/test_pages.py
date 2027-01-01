@@ -9,6 +9,7 @@ PAGES_DIRECTORY = os.path.join(os.path.dirname(__file__), "..", "pages")
 BENCH_NGINX_TEMPLATE = os.path.join(
     os.path.dirname(__file__), "..", "templates", "bench", "nginx.conf.jinja2"
 )
+NGINX_TEMPLATE = os.path.join(os.path.dirname(__file__), "..", "templates", "nginx", "nginx.conf.jinja2")
 
 
 def read_pages():
@@ -25,6 +26,11 @@ class TestPages(unittest.TestCase):
         for name, html in read_pages():
             self.assertNotIn("<link", html, name)
             self.assertNotIn('src="http', html, name)
+
+    def test_server_header_names_dokos_cloud(self):
+        # @dokos: Press compares this name to recognise our own proxies
+        with open(NGINX_TEMPLATE) as f:
+            self.assertIn("more_set_headers 'Server: Dokos Cloud';", f.read())
 
     def test_visited_links_are_marked_but_never_the_button(self):
         # a bare a:visited outranks .button's own colour and repaints its white label purple
