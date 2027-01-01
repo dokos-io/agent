@@ -14,6 +14,8 @@ setup(
     packages=find_packages(),
     zip_safe=False,
     install_requires=install_requires,
+    # @dokos: filelock 4.3 needs Python 3.11. An older Python must refuse the update, not half install it
+    python_requires=">=3.11",
     entry_points={
         "console_scripts": [
             "agent = agent.cli:cli",

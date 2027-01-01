@@ -12,7 +12,7 @@ import requests
 
 from agent.bench import Bench
 from agent.proxy import Proxy
-from agent.server import Server
+from agent.server import DEFAULT_PRESS_URL, Server
 from agent.site import Site
 from agent.utils import get_timestamp
 
@@ -86,7 +86,7 @@ def config(name, user, workers, proxy_ip=None, sentry_dsn=None, press_url=None, 
         "workers": workers,
         "gunicorn_workers": 2,
         "web_port": 25052,
-        "press_url": "https://frappecloud.com",
+        "press_url": DEFAULT_PRESS_URL,
         "db_port": db_port,
     }
     if press_url:

@@ -35,6 +35,9 @@ from agent.patch_handler import run_patches
 from agent.site import Site
 from agent.utils import get_supervisor_processes_status, is_registry_healthy
 
+BENCH_CONTAINER_NAME = re.compile(r"bench-\d+-\d+-")
+DEFAULT_PRESS_URL = "https://cloud.dokos.io"
+
 
 def is_ip_network(value: object) -> bool:
     """Whether the value is an IP address or CIDR that nginx will accept."""
@@ -94,7 +97,7 @@ class Server(Base):
 
     @property
     def press_url(self):
-        return self.config.get("press_url", "https://frappecloud.com")
+        return self.config.get("press_url", DEFAULT_PRESS_URL)
 
     @property
     def backup_workers(self) -> int:
@@ -545,13 +548,79 @@ class Server(Base):
     @step("Remove Unused Docker Artefacts")
     def remove_unused_docker_artefacts(self):
         before = self.execute("docker system df -v")["output"].split("\n")
-        prune = self.execute("docker system prune -af")["output"].split("\n")
+        prune = [
+            *self._remove_stopped_containers(),
+            *self._remove_unused_images(),
+            *self._docker_lines("docker network prune -f"),
+            *self._docker_lines("docker builder prune -af"),
+        ]
         after = self.execute("docker system df -v")["output"].split("\n")
         return {
             "before": before,
             "prune": prune,
             "after": after,
         }
+
+    def _docker_lines(self, command: str) -> list[str]:
+        return [line for line in self.execute(command)["output"].split("\n") if line.strip()]
+
+    def _try_docker_lines(self, command: str) -> list[str]:
+        """One container or image that cannot be removed must not stop the cleanup."""
+        try:
+            return self._docker_lines(command)
+        except AgentException:
+            return [f"failed: {command}"]
+
+    def _remove_stopped_containers(self) -> list[str]:
+        """Remove the stopped containers, except those of benches."""
+        removed = []
+        for line in self._docker_lines(
+            "docker ps -a --no-trunc --filter status=exited --filter status=created --filter status=dead "
+            "--format '{{.ID}} {{.Names}}'"
+        ):
+            container, _, name = line.partition(" ")
+            if BENCH_CONTAINER_NAME.match(name) or os.path.exists(os.path.join(self.benches_directory, name)):
+                continue
+            removed += self._try_docker_lines(f"docker rm {shlex.quote(container)}")
+        return removed
+
+    def _remove_unused_images(self) -> list[str]:
+        """Remove the images that no container and no bench folder uses.
+
+        `docker image prune -a` is not safe here: when an image in use has several names, it removes
+        all of them but one. The name in the config of the bench can go, and the bench cannot start again.
+        """
+        # The images are listed first: one that a new bench takes after that is seen as used
+        images = self._docker_lines("docker images --no-trunc --format '{{.ID}} {{.Repository}}:{{.Tag}}'")
+        used_ids, used_names = self._get_used_images()
+        used_ids |= {
+            image for image, _, name in (line.partition(" ") for line in images) if name in used_names
+        }
+
+        removed = []
+        for line in images:
+            image, _, name = line.partition(" ")
+            if image in used_ids:
+                continue
+            removed += self._try_docker_lines(
+                f"docker rmi {shlex.quote(image if '<none>' in name else name)}"
+            )
+        return removed
+
+    def _get_used_images(self) -> tuple[set[str], set[str]]:
+        """IDs of the images of all containers, and names of the images in the bench configs."""
+        ids, names = set(), set()
+        containers = self._docker_lines("docker ps -aq --no-trunc")
+        if containers:
+            ids.update(self._docker_lines(f"docker inspect -f '{{{{.Image}}}}' {' '.join(containers)}"))
+
+        # Not `self.benches`, which skips a bench with a config that it cannot read
+        for bench in os.listdir(self.benches_directory):
+            config = os.path.join(self.benches_directory, bench, "config.json")
+            if os.path.exists(config):
+                with open(config) as f:
+                    names.add(json.load(f).get("docker_image"))
+        return ids, names
 
     def _move_bench_to_archived_directory(self, bench_name):
         if not os.path.exists(self.archived_directory):

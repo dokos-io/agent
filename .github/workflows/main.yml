@@ -21,7 +21,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
-          python-version: "3.8"
+          python-version: "3.12"
 
       - name: Install dependencies
         run: |
@@ -38,11 +38,11 @@ jobs:
   unit-tests:
     name: "Unit Tests (Python ${{ matrix.python-version }})"
     runs-on: ubuntu-24.04
-    # @dokos: the servers run both versions
+    # @dokos: the servers run the agent on their own Python 3.12
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.8", "3.10"]
+        python-version: ["3.12"]
 
     steps:
       - name: Checkout code
@@ -85,7 +85,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v4
         with:
-          python-version: "3.8"
+          python-version: "3.12"
 
       # The shim is built from source on every backup, not committed - so there
       # is no binary to compare against. The runner ships make + gcc, so this
