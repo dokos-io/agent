@@ -1,6 +1,8 @@
 from prometheus_client.core import CounterMetricFamily, GaugeMetricFamily
 from prometheus_client.registry import Collector
 from redis import Redis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 from rq import Queue, Worker
 from rq.job import JobStatus
 
@@ -45,7 +47,9 @@ class RQCollector(Collector):
     def __init__(self, name: str, port: int):
         self.name = name
         self.port = port
-        self.conn = Redis(port=port)
+        # redis 8 and later retry a refused connection for several seconds. A stopped bench must fail
+        # at once: the scrape of all the benches has 10 seconds.
+        self.conn = Redis(port=port, retry=Retry(NoBackoff(), 0))
         super().__init__()
 
     def collect(self):
